@@ -1,0 +1,671 @@
+{
+    "info": {
+        "_postman_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "name": "Pão Nosso API",
+        "description": "Collection completa da API Pão Nosso B2B.\n\n## Setup rápido\n1. Importe esta collection no Postman ou Insomnia\n2. Confirme que a API está rodando em `http://localhost:3000`\n3. Execute **🏪 Padarias → Listar Padarias** para popular `bakeryId`\n4. Execute **🏢 Auth → Login** para gerar o `jwtToken` automaticamente\n5. Execute **🥐 Produtos → Listar Produtos** para popular `productId`\n6. A partir daí todos os outros requests funcionam com as variáveis preenchidas\n\n## Credenciais de demo (seed)\nTodos os usuários usam senha `Senha@123`\n\n| Tipo | Credencial |\n|---|---|\n| Bakery API Key (Pão de Mel) | `bak_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6` |\n| Company MCP Key (Acme) | `cpk_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1` |\n| Admin login | `joao.silva@acme.com.br` / `Senha@123` |",
+        "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    },
+    "variable": [
+        { "key": "baseUrl",        "value": "http://localhost:3000", "type": "string" },
+        { "key": "bakeryApiKey",   "value": "bak_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6", "type": "string" },
+        { "key": "companyApiKey",  "value": "cpk_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "type": "string" },
+        { "key": "jwtToken",       "value": "", "type": "string" },
+        { "key": "bakeryId",       "value": "", "type": "string" },
+        { "key": "companyId",      "value": "", "type": "string" },
+        { "key": "orderId",        "value": "", "type": "string" },
+        { "key": "productId",      "value": "", "type": "string" },
+        { "key": "apiKeyId",       "value": "", "type": "string" },
+        { "key": "cronSecret",     "value": "dev-cron-secret-2025", "type": "string" }
+    ],
+    "item": [
+        {
+            "name": "🏪 Padarias",
+            "item": [
+                {
+                    "name": "Cadastrar Padaria",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('bakeryId', body.data.id);",
+                                    "    pm.collectionVariables.set('bakeryApiKey', body.data.apiKey);",
+                                    "    console.log('bakeryId e bakeryApiKey salvos.');",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [{ "key": "Content-Type", "value": "application/json" }],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"name\": \"Padaria Nova\",\n    \"cnpj\": \"11222333000181\",\n    \"email\": \"contato@padarianova.com.br\",\n    \"webhookUrl\": \"http://localhost:9001/webhook/nova\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/register",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "register"]
+                        },
+                        "description": "Cadastro público — retorna api_key exibida apenas UMA vez.\nO teste salva `bakeryId` e `bakeryApiKey` automaticamente."
+                    }
+                },
+                {
+                    "name": "Listar Padarias",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 200) {",
+                                    "    const body = pm.response.json();",
+                                    "    if (body.data && body.data.length > 0) {",
+                                    "        pm.collectionVariables.set('bakeryId', body.data[0].id);",
+                                    "        console.log('bakeryId salvo:', body.data[0].id);",
+                                    "    }",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries?page=1&pageSize=20",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries"],
+                            "query": [
+                                { "key": "page",     "value": "1" },
+                                { "key": "pageSize", "value": "20" },
+                                { "key": "name",     "value": "", "disabled": true }
+                            ]
+                        },
+                        "description": "Lista padarias ativas. Salva o `bakeryId` da primeira padaria automaticamente."
+                    }
+                },
+                {
+                    "name": "Detalhes da Padaria",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}"]
+                        },
+                        "description": "Requer `bakeryId` — execute **Listar Padarias** antes."
+                    }
+                },
+                {
+                    "name": "Atualizar Padaria",
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" },
+                            { "key": "x-api-key",    "value": "{{bakeryApiKey}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"webhookUrl\": \"http://localhost:9001/webhook/atualizado\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}"]
+                        },
+                        "description": "Autenticação: `x-api-key` da padaria.\nCampos aceitos: `name`, `email`, `webhookUrl`."
+                    }
+                },
+                {
+                    "name": "Desativar Padaria (admin)",
+                    "request": {
+                        "method": "DELETE",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}"]
+                        },
+                        "description": "Soft delete. Requer JWT com `role: admin`.\nExecute **Login** com joao.silva@acme.com.br antes."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "🥐 Produtos",
+            "item": [
+                {
+                    "name": "Listar Produtos",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 200) {",
+                                    "    const body = pm.response.json();",
+                                    "    if (body.data && body.data.length > 0) {",
+                                    "        pm.collectionVariables.set('productId', body.data[0].id);",
+                                    "        console.log('productId salvo:', body.data[0].id);",
+                                    "    }",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/products?page=1&pageSize=20",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "products"],
+                            "query": [
+                                { "key": "page",     "value": "1" },
+                                { "key": "pageSize", "value": "20" },
+                                { "key": "bakeryId", "value": "", "disabled": true },
+                                { "key": "search",   "value": "", "disabled": true },
+                                { "key": "unit",     "value": "", "disabled": true, "description": "un | kg | slice" }
+                            ]
+                        },
+                        "description": "Lista todos os produtos ativos. Salva o `productId` do primeiro automaticamente."
+                    }
+                },
+                {
+                    "name": "Comparar Preços por Nome",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/products/compare?name=pão+de+queijo",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "products", "compare"],
+                            "query": [
+                                { "key": "name", "value": "pão+de+queijo" }
+                            ]
+                        },
+                        "description": "Busca o produto pelo nome em todas as padarias e retorna ordenado por preço crescente.\nExperimente: `cappuccino`, `croissant`, `tapioca`, `brownie`."
+                    }
+                },
+                {
+                    "name": "Detalhes do Produto",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/products/{{productId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "products", "{{productId}}"]
+                        },
+                        "description": "Requer `productId` — execute **Listar Produtos** antes."
+                    }
+                },
+                {
+                    "name": "Criar Produto",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('productId', body.data.id);",
+                                    "    console.log('productId salvo:', body.data.id);",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" },
+                            { "key": "x-api-key",    "value": "{{bakeryApiKey}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"name\": \"Pão de Mel Artesanal\",\n    \"description\": \"Pão de mel com doce de leite e chocolate\",\n    \"price\": 5.90,\n    \"unit\": \"un\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}/products",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}", "products"]
+                        },
+                        "description": "Autenticação: `x-api-key` da padaria.\n`unit`: `un` | `kg` | `slice`\n`photoUrl` é opcional."
+                    }
+                },
+                {
+                    "name": "Atualizar Produto",
+                    "request": {
+                        "method": "PUT",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" },
+                            { "key": "x-api-key",    "value": "{{bakeryApiKey}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"price\": 6.50,\n    \"description\": \"Versão premium com brigadeiro belga\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}/products/{{productId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}", "products", "{{productId}}"]
+                        },
+                        "description": "Todos os campos são opcionais (PATCH semântico)."
+                    }
+                },
+                {
+                    "name": "Desativar Produto",
+                    "request": {
+                        "method": "DELETE",
+                        "header": [
+                            { "key": "x-api-key", "value": "{{bakeryApiKey}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/bakeries/{{bakeryId}}/products/{{productId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "bakeries", "{{bakeryId}}", "products", "{{productId}}"]
+                        },
+                        "description": "Soft delete. Apenas a padaria dona do produto pode desativar."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "🏢 Empresas e Autenticação",
+            "item": [
+                {
+                    "name": "Cadastrar Empresa",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('jwtToken', body.data.token);",
+                                    "    pm.collectionVariables.set('companyId', body.data.companyId);",
+                                    "    console.log('jwtToken e companyId salvos.');",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [{ "key": "Content-Type", "value": "application/json" }],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"companyName\": \"Tech Demo Ltda\",\n    \"cnpj\": \"11223344000155\",\n    \"email\": \"admin@techdemo.com.br\",\n    \"userName\": \"Admin Demo\",\n    \"password\": \"Senha@123\",\n    \"confirmPassword\": \"Senha@123\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/register",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "register"]
+                        },
+                        "description": "Cria Company + CompanyUser admin em uma transaction.\nRetorna JWT e companyId (salvos automaticamente pelo teste)."
+                    }
+                },
+                {
+                    "name": "Login",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 200) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('jwtToken', body.data.token);",
+                                    "    // Decodifica o payload JWT para extrair companyId",
+                                    "    try {",
+                                    "        const payload = JSON.parse(atob(body.data.token.split('.')[1]));",
+                                    "        pm.collectionVariables.set('companyId', payload.companyId);",
+                                    "        console.log('Login OK. companyId:', payload.companyId);",
+                                    "    } catch(e) {",
+                                    "        console.log('Login OK. Token salvo.');",
+                                    "    }",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [{ "key": "Content-Type", "value": "application/json" }],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"email\": \"joao.silva@acme.com.br\",\n    \"password\": \"Senha@123\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/login",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "login"]
+                        },
+                        "description": "Outros usuários de demo:\n- `maria.santos@acme.com.br` (member)\n- `carlos.oliveira@startupxyz.com.br` (admin)\n- `pedro.costa@consultoriaabc.com.br` (admin)\n\nTodos com senha `Senha@123`. O teste salva `jwtToken` e `companyId` automaticamente."
+                    }
+                },
+                {
+                    "name": "Meus Dados",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/me",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "me"]
+                        },
+                        "description": "Retorna dados do usuário logado e sua empresa.\nRequer **Login** antes."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "🔑 API Keys (MCP/Bot)",
+            "item": [
+                {
+                    "name": "Criar API Key",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('companyApiKey', body.data.key);",
+                                    "    console.log('companyApiKey salva. Guarde-a — não será exibida novamente!');",
+                                    "    console.log('Key:', body.data.key);",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type",  "value": "application/json" },
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"label\": \"Bot matinal v2\"\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/{{companyId}}/api-keys",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "{{companyId}}", "api-keys"]
+                        },
+                        "description": "A chave raw (`cpk_...`) é retornada **apenas uma vez** — salva automaticamente em `companyApiKey`.\nRequer JWT de usuário `admin`."
+                    }
+                },
+                {
+                    "name": "Listar API Keys",
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 200) {",
+                                    "    const body = pm.response.json();",
+                                    "    if (body.data && body.data.length > 0) {",
+                                    "        pm.collectionVariables.set('apiKeyId', body.data[0].id);",
+                                    "        console.log('apiKeyId salvo:', body.data[0].id);",
+                                    "    }",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/{{companyId}}/api-keys",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "{{companyId}}", "api-keys"]
+                        },
+                        "description": "Lista keys ativas (sem expor o hash). Salva `apiKeyId` automaticamente."
+                    }
+                },
+                {
+                    "name": "Revogar API Key",
+                    "request": {
+                        "method": "DELETE",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/companies/{{companyId}}/api-keys/{{apiKeyId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "companies", "{{companyId}}", "api-keys", "{{apiKeyId}}"]
+                        },
+                        "description": "Soft delete (active: false). Execute **Listar API Keys** antes para popular `apiKeyId`."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "📦 Pedidos",
+            "item": [
+                {
+                    "name": "Criar Pedido (JWT)",
+                    "event": [
+                        {
+                            "listen": "prerequest",
+                            "script": {
+                                "exec": [
+                                    "// Define a data de entrega como amanhã automaticamente",
+                                    "const tomorrow = new Date();",
+                                    "tomorrow.setDate(tomorrow.getDate() + 1);",
+                                    "const pad = n => String(n).padStart(2, '0');",
+                                    "const dateStr = `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth()+1)}-${pad(tomorrow.getDate())}`;",
+                                    "pm.collectionVariables.set('deliveryDate', dateStr);",
+                                    "console.log('deliveryDate:', dateStr);"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        },
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('orderId', body.data.id);",
+                                    "    console.log('orderId salvo:', body.data.id);",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type",  "value": "application/json" },
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"deliveryDate\": \"{{deliveryDate}}\",\n    \"items\": [\n        {\n            \"productId\": \"{{productId}}\",\n            \"quantity\": 10\n        }\n    ]\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders"]
+                        },
+                        "description": "**Pré-requisitos:** execute **Login** e **Listar Produtos** antes.\nO pre-request script define `deliveryDate` como amanhã automaticamente.\nPedidos com `deliveryDate` igual a hoje falham após 09:00 (cutoff).\nO teste salva `orderId` automaticamente."
+                    }
+                },
+                {
+                    "name": "Criar Pedido (API Key MCP)",
+                    "event": [
+                        {
+                            "listen": "prerequest",
+                            "script": {
+                                "exec": [
+                                    "const tomorrow = new Date();",
+                                    "tomorrow.setDate(tomorrow.getDate() + 1);",
+                                    "const pad = n => String(n).padStart(2, '0');",
+                                    "const dateStr = `${tomorrow.getFullYear()}-${pad(tomorrow.getMonth()+1)}-${pad(tomorrow.getDate())}`;",
+                                    "pm.collectionVariables.set('deliveryDate', dateStr);"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        },
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": [
+                                    "if (pm.response.code === 201) {",
+                                    "    const body = pm.response.json();",
+                                    "    pm.collectionVariables.set('orderId', body.data.id);",
+                                    "    console.log('orderId salvo:', body.data.id);",
+                                    "}"
+                                ],
+                                "type": "text/javascript"
+                            }
+                        }
+                    ],
+                    "request": {
+                        "method": "POST",
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json" },
+                            { "key": "x-api-key",    "value": "{{companyApiKey}}" }
+                        ],
+                        "body": {
+                            "mode": "raw",
+                            "raw": "{\n    \"deliveryDate\": \"{{deliveryDate}}\",\n    \"items\": [\n        {\n            \"productId\": \"{{productId}}\",\n            \"quantity\": 25\n        }\n    ]\n}"
+                        },
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders"]
+                        },
+                        "description": "Autenticação via `x-api-key` de empresa (CompanyApiKey para bots/MCP).\nO pedido é registrado com `placed_via: mcp`.\nUsa a chave da Acme Tecnologia por padrão."
+                    }
+                },
+                {
+                    "name": "Listar Pedidos",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders?page=1&pageSize=20",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders"],
+                            "query": [
+                                { "key": "page",     "value": "1" },
+                                { "key": "pageSize", "value": "20" },
+                                { "key": "status",   "value": "", "disabled": true, "description": "pending | confirmed | partial | failed | cancelled" },
+                                { "key": "dateFrom", "value": "", "disabled": true, "description": "YYYY-MM-DD" },
+                                { "key": "dateTo",   "value": "", "disabled": true, "description": "YYYY-MM-DD" }
+                            ]
+                        },
+                        "description": "Lista pedidos da empresa do usuário logado. O seed populou ~8 pedidos para a Acme."
+                    }
+                },
+                {
+                    "name": "Pedido de Hoje",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders/today",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders", "today"]
+                        },
+                        "description": "Retorna o pedido de hoje ou `null`.\nSempre verificar este endpoint antes de criar um novo pedido para evitar duplicatas."
+                    }
+                },
+                {
+                    "name": "Detalhes do Pedido",
+                    "request": {
+                        "method": "GET",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders/{{orderId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders", "{{orderId}}"]
+                        },
+                        "description": "Retorna pedido completo com itens e status de cada BakeryDispatch.\nExecute **Criar Pedido** antes para popular `orderId`."
+                    }
+                },
+                {
+                    "name": "Cancelar Pedido",
+                    "request": {
+                        "method": "DELETE",
+                        "header": [
+                            { "key": "Authorization", "value": "Bearer {{jwtToken}}" }
+                        ],
+                        "url": {
+                            "raw": "{{baseUrl}}/v1/orders/{{orderId}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["v1", "orders", "{{orderId}}"]
+                        },
+                        "description": "Só cancela se `status === pending` E antes do `cutoffAt` (09:00).\nRetorna 400 se o prazo já passou."
+                    }
+                }
+            ]
+        },
+        {
+            "name": "⚙️ Cron Jobs",
+            "item": [
+                {
+                    "name": "Processar Fila Principal",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/cron-jobs?token={{cronSecret}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["cron-jobs"],
+                            "query": [
+                                { "key": "token", "value": "{{cronSecret}}" }
+                            ]
+                        },
+                        "description": "Processa até 5 mensagens da fila SQS principal.\nRequer `CRON_SECRET` válido. Em ambiente local sem SQS configurado, retorna erro de conexão AWS (esperado)."
+                    }
+                },
+                {
+                    "name": "Reprocessar Fila de Contingência",
+                    "request": {
+                        "method": "GET",
+                        "header": [],
+                        "url": {
+                            "raw": "{{baseUrl}}/cron-jobs-contingency?token={{cronSecret}}",
+                            "host": ["{{baseUrl}}"],
+                            "path": ["cron-jobs-contingency"],
+                            "query": [
+                                { "key": "token", "value": "{{cronSecret}}" }
+                            ]
+                        },
+                        "description": "Move mensagens com falha de volta para a fila principal para reprocessamento."
+                    }
+                }
+            ]
+        }
+    ]
+}

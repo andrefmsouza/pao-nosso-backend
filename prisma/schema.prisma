@@ -1,0 +1,169 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("POSTGRES_URL")
+}
+
+enum OrderStatus {
+  pending
+  confirmed
+  partial
+  failed
+  cancelled
+}
+
+enum DispatchStatus {
+  pending
+  delivered
+  failed
+}
+
+enum CompanyUserRole {
+  admin
+  member
+}
+
+enum PlacedVia {
+  api
+  mcp
+}
+
+enum ProductUnit {
+  un
+  kg
+  slice
+}
+
+model Bakery {
+  id            String   @id @default(uuid())
+  name          String
+  cnpj          String   @unique
+  email         String   @unique
+  apiKey        String   @unique @map("api_key")
+  webhookUrl    String?  @map("webhook_url")
+  webhookSecret String   @map("webhook_secret")
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  products   Product[]
+  dispatches BakeryDispatch[]
+  orderItems OrderItem[]
+
+  @@map("bakeries")
+}
+
+model Product {
+  id          String      @id @default(uuid())
+  bakeryId    String      @map("bakery_id")
+  name        String
+  description String?
+  price       Decimal     @db.Decimal(10, 2)
+  unit        ProductUnit @default(un)
+  photoUrl    String?     @map("photo_url")
+  active      Boolean     @default(true)
+  createdAt   DateTime    @default(now()) @map("created_at")
+
+  bakery     Bakery      @relation(fields: [bakeryId], references: [id])
+  orderItems OrderItem[]
+
+  @@map("products")
+}
+
+model Company {
+  id        String   @id @default(uuid())
+  name      String
+  cnpj      String   @unique
+  email     String   @unique
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  users   CompanyUser[]
+  apiKeys CompanyApiKey[]
+  orders  Order[]
+
+  @@map("companies")
+}
+
+model CompanyUser {
+  id        String          @id @default(uuid())
+  companyId String          @map("company_id")
+  name      String
+  email     String          @unique
+  password  String
+  role      CompanyUserRole @default(member)
+  active    Boolean         @default(true)
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  company Company @relation(fields: [companyId], references: [id])
+
+  @@map("company_users")
+}
+
+model CompanyApiKey {
+  id         String    @id @default(uuid())
+  companyId  String    @map("company_id")
+  label      String
+  keyHash    String    @unique @map("key_hash")
+  active     Boolean   @default(true)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  lastUsedAt DateTime? @map("last_used_at")
+
+  company Company @relation(fields: [companyId], references: [id])
+
+  @@map("company_api_keys")
+}
+
+model Order {
+  id        String      @id @default(uuid())
+  companyId String      @map("company_id")
+  status    OrderStatus @default(pending)
+  orderDate DateTime    @map("order_date") @db.Date
+  cutoffAt  DateTime    @map("cutoff_at")
+  placedVia PlacedVia   @default(api) @map("placed_via")
+  total     Decimal     @db.Decimal(10, 2)
+  active    Boolean     @default(true)
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  company    Company         @relation(fields: [companyId], references: [id])
+  items      OrderItem[]
+  dispatches BakeryDispatch[]
+
+  @@map("orders")
+}
+
+model OrderItem {
+  id        String  @id @default(uuid())
+  orderId   String  @map("order_id")
+  productId String  @map("product_id")
+  bakeryId  String  @map("bakery_id")
+  quantity  Int
+  unitPrice Decimal @db.Decimal(10, 2) @map("unit_price")
+
+  order   Order   @relation(fields: [orderId], references: [id])
+  product Product @relation(fields: [productId], references: [id])
+  bakery  Bakery  @relation(fields: [bakeryId], references: [id])
+
+  @@map("order_items")
+}
+
+model BakeryDispatch {
+  id                 String         @id @default(uuid())
+  orderId            String         @map("order_id")
+  bakeryId           String         @map("bakery_id")
+  status             DispatchStatus @default(pending)
+  attempts           Int            @default(0)
+  lastAttemptAt      DateTime?      @map("last_attempt_at")
+  nextAttemptAt      DateTime?      @map("next_attempt_at")
+  webhookPayload     Json?          @map("webhook_payload")
+  lastResponseStatus Int?           @map("last_response_status")
+  lastResponseBody   String?        @map("last_response_body")
+  createdAt          DateTime       @default(now()) @map("created_at")
+
+  order  Order  @relation(fields: [orderId], references: [id])
+  bakery Bakery @relation(fields: [bakeryId], references: [id])
+
+  @@map("bakery_dispatches")
+}
