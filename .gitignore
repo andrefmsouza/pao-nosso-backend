@@ -1,8 +1,8 @@
 node_modules/
 dist/
-.env
-.env.production
-*.log
 coverage/
+.env
+.env.*
+!.env.example
+*.log
 .DS_Store
-CONTEXT.md

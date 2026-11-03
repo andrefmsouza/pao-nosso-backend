@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:17-alpine
     container_name: pao_nosso_db
     environment:
       POSTGRES_DB: pao_nosso
@@ -10,6 +10,8 @@ services:
       - '5432:5432'
     volumes:
       - pao_nosso_data:/var/lib/postgresql/data
+      # Creates the pao_nosso_test database used by the integration tests
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U pao_nosso -d pao_nosso']
       interval: 5s

@@ -4,7 +4,7 @@ generator client {
 
 datasource db {
   provider = "postgresql"
-  url      = env("POSTGRES_URL")
+  url      = env("DATABASE_URL")
 }
 
 enum OrderStatus {
@@ -15,10 +15,17 @@ enum OrderStatus {
   cancelled
 }
 
-enum DispatchStatus {
+enum DeliveryStatus {
   pending
+  processing
   delivered
   failed
+  cancelled
+}
+
+enum WebhookEvent {
+  order_placed    @map("order.placed")
+  order_cancelled @map("order.cancelled")
 }
 
 enum CompanyUserRole {
@@ -38,47 +45,53 @@ enum ProductUnit {
 }
 
 model Bakery {
-  id            String   @id @default(uuid())
+  id            String   @id @default(uuid()) @db.Uuid
   name          String
   cnpj          String   @unique
   email         String   @unique
-  apiKey        String   @unique @map("api_key")
+  /// HMAC-SHA256 of the API key. The raw key is shown only once, when it is created.
+  apiKeyHash    String   @unique @map("api_key_hash")
   webhookUrl    String?  @map("webhook_url")
+  /// Used to sign webhooks, so it has to be stored in a recoverable form.
   webhookSecret String   @map("webhook_secret")
   active        Boolean  @default(true)
-  createdAt     DateTime @default(now()) @map("created_at")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   products   Product[]
-  dispatches BakeryDispatch[]
   orderItems OrderItem[]
+  deliveries WebhookDelivery[]
 
   @@map("bakeries")
 }
 
 model Product {
-  id          String      @id @default(uuid())
-  bakeryId    String      @map("bakery_id")
+  id          String      @id @default(uuid()) @db.Uuid
+  bakeryId    String      @map("bakery_id") @db.Uuid
   name        String
   description String?
   price       Decimal     @db.Decimal(10, 2)
   unit        ProductUnit @default(un)
   photoUrl    String?     @map("photo_url")
   active      Boolean     @default(true)
-  createdAt   DateTime    @default(now()) @map("created_at")
+  createdAt   DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   bakery     Bakery      @relation(fields: [bakeryId], references: [id])
   orderItems OrderItem[]
 
+  @@index([bakeryId])
   @@map("products")
 }
 
 model Company {
-  id        String   @id @default(uuid())
+  id        String   @id @default(uuid()) @db.Uuid
   name      String
   cnpj      String   @unique
   email     String   @unique
   active    Boolean  @default(true)
-  createdAt DateTime @default(now()) @map("created_at")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   users   CompanyUser[]
   apiKeys CompanyApiKey[]
@@ -88,82 +101,116 @@ model Company {
 }
 
 model CompanyUser {
-  id        String          @id @default(uuid())
-  companyId String          @map("company_id")
-  name      String
-  email     String          @unique
-  password  String
-  role      CompanyUserRole @default(member)
-  active    Boolean         @default(true)
-  createdAt DateTime        @default(now()) @map("created_at")
+  id           String          @id @default(uuid()) @db.Uuid
+  companyId    String          @map("company_id") @db.Uuid
+  name         String
+  email        String          @unique
+  /// scrypt hash with a per-user salt (see src/lib/password.ts)
+  passwordHash String          @map("password_hash")
+  role         CompanyUserRole @default(member)
+  active       Boolean         @default(true)
+  createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   company Company @relation(fields: [companyId], references: [id])
+  orders  Order[]
 
+  @@index([companyId])
   @@map("company_users")
 }
 
+/// Keys used by AI agents and integrations to order on behalf of a company.
 model CompanyApiKey {
-  id         String    @id @default(uuid())
-  companyId  String    @map("company_id")
-  label      String
-  keyHash    String    @unique @map("key_hash")
-  active     Boolean   @default(true)
-  createdAt  DateTime  @default(now()) @map("created_at")
-  lastUsedAt DateTime? @map("last_used_at")
+  id            String    @id @default(uuid()) @db.Uuid
+  companyId     String    @map("company_id") @db.Uuid
+  label         String
+  /// First characters of the key, so people can tell keys apart without seeing them
+  keyPrefix     String    @map("key_prefix")
+  keyHash       String    @unique @map("key_hash")
+  /// Optional cap for a single order placed with this key
+  maxOrderTotal Decimal?  @map("max_order_total") @db.Decimal(10, 2)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz(3)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(3)
 
   company Company @relation(fields: [companyId], references: [id])
+  orders  Order[]
 
+  @@index([companyId])
   @@map("company_api_keys")
 }
 
 model Order {
-  id        String      @id @default(uuid())
-  companyId String      @map("company_id")
-  status    OrderStatus @default(pending)
-  orderDate DateTime    @map("order_date") @db.Date
-  cutoffAt  DateTime    @map("cutoff_at")
-  placedVia PlacedVia   @default(api) @map("placed_via")
-  total     Decimal     @db.Decimal(10, 2)
-  active    Boolean     @default(true)
-  createdAt DateTime    @default(now()) @map("created_at")
+  id             String      @id @default(uuid()) @db.Uuid
+  companyId      String      @map("company_id") @db.Uuid
+  status         OrderStatus @default(pending)
+  deliveryDate   DateTime    @map("delivery_date") @db.Date
+  cutoffAt       DateTime    @map("cutoff_at") @db.Timestamptz(3)
+  placedVia      PlacedVia   @default(api) @map("placed_via")
+  placedByUserId String?     @map("placed_by_user_id") @db.Uuid
+  apiKeyId       String?     @map("api_key_id") @db.Uuid
+  idempotencyKey String?     @map("idempotency_key")
+  /// SHA-256 of the request body, to reject an Idempotency-Key reused with a different order
+  requestHash    String?     @map("request_hash")
+  total          Decimal     @db.Decimal(10, 2)
+  cancelledAt    DateTime?   @map("cancelled_at") @db.Timestamptz(3)
+  createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  company    Company         @relation(fields: [companyId], references: [id])
-  items      OrderItem[]
-  dispatches BakeryDispatch[]
+  company      Company           @relation(fields: [companyId], references: [id])
+  placedByUser CompanyUser?      @relation(fields: [placedByUserId], references: [id])
+  apiKey       CompanyApiKey?    @relation(fields: [apiKeyId], references: [id])
+  items        OrderItem[]
+  deliveries   WebhookDelivery[]
 
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId, deliveryDate])
   @@map("orders")
 }
 
 model OrderItem {
-  id        String  @id @default(uuid())
-  orderId   String  @map("order_id")
-  productId String  @map("product_id")
-  bakeryId  String  @map("bakery_id")
-  quantity  Int
-  unitPrice Decimal @db.Decimal(10, 2) @map("unit_price")
+  id          String      @id @default(uuid()) @db.Uuid
+  orderId     String      @map("order_id") @db.Uuid
+  productId   String      @map("product_id") @db.Uuid
+  bakeryId    String      @map("bakery_id") @db.Uuid
+  /// Snapshot of the product when the order was placed
+  productName String      @map("product_name")
+  unit        ProductUnit
+  quantity    Int
+  unitPrice   Decimal     @map("unit_price") @db.Decimal(10, 2)
 
   order   Order   @relation(fields: [orderId], references: [id])
   product Product @relation(fields: [productId], references: [id])
   bakery  Bakery  @relation(fields: [bakeryId], references: [id])
 
+  @@index([orderId])
+  @@index([bakeryId])
   @@map("order_items")
 }
 
-model BakeryDispatch {
-  id                 String         @id @default(uuid())
-  orderId            String         @map("order_id")
-  bakeryId           String         @map("bakery_id")
-  status             DispatchStatus @default(pending)
+/// Transactional outbox: one row per webhook a bakery must receive.
+/// Rows are written in the same transaction as the order and delivered by the worker.
+model WebhookDelivery {
+  id                 String         @id @db.Uuid
+  orderId            String         @map("order_id") @db.Uuid
+  bakeryId           String         @map("bakery_id") @db.Uuid
+  event              WebhookEvent
+  status             DeliveryStatus @default(pending)
+  payload            Json
   attempts           Int            @default(0)
-  lastAttemptAt      DateTime?      @map("last_attempt_at")
-  nextAttemptAt      DateTime?      @map("next_attempt_at")
-  webhookPayload     Json?          @map("webhook_payload")
+  nextAttemptAt      DateTime       @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  lockedAt           DateTime?      @map("locked_at") @db.Timestamptz(3)
+  lastAttemptAt      DateTime?      @map("last_attempt_at") @db.Timestamptz(3)
+  deliveredAt        DateTime?      @map("delivered_at") @db.Timestamptz(3)
   lastResponseStatus Int?           @map("last_response_status")
-  lastResponseBody   String?        @map("last_response_body")
-  createdAt          DateTime       @default(now()) @map("created_at")
+  lastError          String?        @map("last_error")
+  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   order  Order  @relation(fields: [orderId], references: [id])
   bakery Bakery @relation(fields: [bakeryId], references: [id])
 
-  @@map("bakery_dispatches")
+  @@unique([orderId, bakeryId, event])
+  @@index([status, nextAttemptAt])
+  @@map("webhook_deliveries")
 }

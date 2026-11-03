@@ -1,19 +1,22 @@
 {
     "compilerOptions": {
-        "target": "ES2020",
-        "module": "commonjs",
-        "lib": ["ES2020"],
-        "outDir": "./dist",
-        "rootDir": "./src",
-        "strict": false,
+        "target": "ES2023",
+        "lib": ["ES2023"],
+        "module": "NodeNext",
+        "moduleResolution": "NodeNext",
+        "strict": true,
+        "noUncheckedIndexedAccess": true,
+        "noImplicitOverride": true,
+        "noFallthroughCasesInSwitch": true,
         "esModuleInterop": true,
-        "allowSyntheticDefaultImports": true,
+        "isolatedModules": true,
+        "verbatimModuleSyntax": true,
+        "resolveJsonModule": true,
         "skipLibCheck": true,
         "forceConsistentCasingInFileNames": true,
-        "resolveJsonModule": true,
-        "declaration": true,
-        "sourceMap": true
+        "outDir": "dist",
+        "sourceMap": true,
+        "types": ["node"]
     },
-    "include": ["src/**/*"],
-    "exclude": ["node_modules", "dist", "src/__tests__"]
+    "include": ["src", "test", "prisma", "scripts", "vitest.config.ts", "prisma.config.ts"]
 }

@@ -1,405 +1,249 @@
-# Pão Nosso 🥐
+# Pão Nosso
 
-**Pão Nosso** is a B2B daily breakfast ordering platform for companies. Bakeries self-register via a public API, publish their product catalog, and configure a webhook URL. Companies browse available bakeries and products, place daily breakfast orders on behalf of their employees, and the platform automatically dispatches each order to the relevant bakeries via webhook. Beyond the REST API, Pão Nosso exposes an **MCP (Model Context Protocol) server** that allows AI assistants (Claude Desktop, custom agents, automated bots) to browse the catalog, compare prices across bakeries, and place orders autonomously.
+B2B breakfast ordering API. Companies order breakfast for their teams from local bakeries, through a REST API or by letting an AI agent do it over MCP. Bakeries publish their catalog through the API and receive each order as a signed webhook.
 
----
+Built with Node.js, TypeScript, Express 5, PostgreSQL and Prisma.
 
-## Quick Start (Demo)
+## Highlights
 
-> Clone, start the database, run the seed and the API is ready to test — no manual configuration required.
+- **Remote MCP server.** Claude, or any MCP client, connects to `/mcp` with a company API key, compares prices across bakeries and places the order. Tools carry MCP annotations (read-only, destructive) and business errors come back as tool errors the agent can read and recover from.
+- **Guardrails for AI agents.** Each API key can have a spending cap per order, `place_order` is idempotent, and agents are told to treat text written by bakeries as data, not instructions.
+- **Webhooks that are not lost.** An order and the webhooks it triggers are saved in the same transaction (transactional outbox). A separate worker delivers them, claiming rows with `FOR UPDATE SKIP LOCKED`, retrying with exponential backoff and jitter, and picking up deliveries left behind by a crashed worker.
+- **Signed webhooks.** HMAC-SHA256 over a timestamp and the raw body, so bakeries can check authenticity and reject replays.
+- **SSRF protection.** Bakeries choose their webhook URLs, so the server only calls public https addresses. DNS is checked when the URL is saved and again when connecting, which also stops DNS rebinding.
+- **Idempotent ordering.** Retrying `POST /v1/orders` with the same `Idempotency-Key` returns the original order instead of creating a second one.
+- **Money and time zones.** Prices use decimal arithmetic and travel as strings (`"12.50"`). The daily cutoff is computed in `America/Sao_Paulo`, whatever the server time zone.
+- **Security basics covered.** scrypt password hashing with a per-user salt, API keys stored as HMAC hashes and shown only once, JWT pinned to HS256, rate limiting on login and sign-up, Helmet headers, validation with Zod, errors in RFC 9457 format, CNPJ check digits (including the alphanumeric format adopted in 2026).
+- **Tested against a real database.** Unit tests plus integration tests on PostgreSQL that cover authorization rules, retries, idempotency and the MCP tools.
+
+## How it works
+
+```mermaid
+flowchart LR
+    agent["AI agent<br/>(Claude or another MCP client)"] -- "MCP over HTTP<br/>company API key" --> api
+    company["Company app"] -- "REST + JWT" --> api
+    bakery["Bakery system"] -- "REST + bakery API key" --> api
+    api["API<br/>(Express)"] -- "order + outbox rows<br/>in one transaction" --> db[("PostgreSQL")]
+    worker["Webhook worker"] -- "claims due rows<br/>(SKIP LOCKED)" --> db
+    worker -- "signed POST,<br/>retries with backoff" --> hook["Bakery webhook"]
+```
+
+1. A company places an order, by REST or through an agent using the MCP tools.
+2. The API validates the cutoff, prices and spending cap, then saves the order, its items and one outbox row per bakery in a single transaction.
+3. The worker delivers each row as a signed `order.placed` webhook. Each bakery only sees its own items.
+4. The order becomes `confirmed` when every bakery received it, `partial` or `failed` otherwise. Cancelling before the cutoff sends `order.cancelled` to the bakeries that already had the order.
+
+## Quick start
+
+Requirements: Node.js 22+ and Docker (or PostgreSQL 14+).
 
 ```bash
-# 1. Clone and install
-git clone https://github.com/your-user/pao-nosso-backend
+git clone https://github.com/andrefmsouza/pao-nosso-backend.git
 cd pao-nosso-backend
 npm install
-
-# 2. Configure environment (values already filled in for demo)
 cp .env.example .env
-
-# 3. Start PostgreSQL (requires Docker)
 docker compose up -d
-
-# 4. Create tables + populate with demo data
 npm run db:setup
-
-# 5. Start the API
 npm run dev
-# → API running at http://localhost:3000
 ```
 
-> **Reset database:** `npm run db:reset` — drops all tables, recreates and re-seeds.
-> **No Docker?** Point `POSTGRES_URL` in `.env` to an existing PostgreSQL 14+ instance and skip step 3.
+`npm run dev` starts three processes:
 
-### Demo credentials
+| Process  | What it does                                                                                     |
+| -------- | ------------------------------------------------------------------------------------------------ |
+| `api`    | REST API and MCP server on http://localhost:3000                                                 |
+| `worker` | Delivers webhooks from the outbox                                                                |
+| `bakery` | Demo receiver on :4000 that plays the seeded bakeries, verifies each signature and prints orders |
 
-All users share the same password: **`Senha@123`**
+"Padaria Central" answers `503` to the first two attempts on purpose, so you can watch the retries in the logs.
 
-#### Bakeries — authenticate via `x-api-key` header
+### Demo accounts
 
-| Bakery | API Key |
-|---|---|
-| Padaria Pão de Mel | `bak_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6` |
-| Padaria Forno de Minas | `bak_b2c3d4e5f6b2c3d4e5f6b2c3d4e5f6b2c3d4e5f6b2c3d4e5` |
-| Confeitaria Doce Arte | `bak_c3d4e5f6c3d4e5f6c3d4e5f6c3d4e5f6c3d4e5f6c3d4e5f6` |
-| Padaria Central | `bak_d4e5f6d4e5f6d4e5f6d4e5f6d4e5f6d4e5f6d4e5f6d4e5f6` |
-| Café & Pão do Bairro | `bak_e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6` |
+All demo users log in with the password `demo-password-123`.
 
-#### Company users — authenticate via `POST /v1/companies/login` → JWT Bearer token
+| Who                           | Credential                                                                           |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| Acme admin                    | `joao@acme.example`                                                                  |
+| Acme member                   | `maria@acme.example`                                                                 |
+| StartupXYZ admin              | `carlos@startupxyz.example`                                                          |
+| Acme agent key (cap R$ 500)   | `cpk_demo_acme_00000000000000000000000000000000000`                                  |
+| StartupXYZ agent key (no cap) | `cpk_demo_startupxyz_000000000000000000000000000000`                                 |
+| Bakery keys                   | `bak_demo_pao_de_mel_…` and the others in [prisma/demo-data.ts](prisma/demo-data.ts) |
 
-| Email | Password | Role | Company |
-|---|---|---|---|
-| `joao.silva@acme.com.br` | `Senha@123` | admin | Acme Tecnologia Ltda |
-| `maria.santos@acme.com.br` | `Senha@123` | member | Acme Tecnologia Ltda |
-| `carlos.oliveira@startupxyz.com.br` | `Senha@123` | admin | StartupXYZ Soluções |
-| `ana.lima@startupxyz.com.br` | `Senha@123` | member | StartupXYZ Soluções |
-| `pedro.costa@consultoriaabc.com.br` | `Senha@123` | admin | Consultoria ABC Ltda |
-| `fernanda.rocha@consultoriaabc.com.br` | `Senha@123` | member | Consultoria ABC Ltda |
+These values are public. Never reuse them outside a local demo.
 
-#### MCP / Bot API Keys — authenticate via `x-api-key` header
+## Try it with Claude
 
-| API Key | Company |
-|---|---|
-| `cpk_a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1` | Acme Tecnologia Ltda |
-| `cpk_b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2` | StartupXYZ Soluções |
-| `cpk_c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3` | Consultoria ABC Ltda |
+With [Claude Code](https://docs.claude.com/en/docs/claude-code):
 
-> **Note:** SQS (webhook dispatch) and email require AWS/SMTP configuration. All CRUD endpoints work without them — SQS failures are caught silently and do not block the API response.
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Pão Nosso Platform                    │
-│                                                         │
-│   ┌─────────────┐    ┌──────────────┐    ┌──────────┐  │
-│   │  Bakery API │    │  Company API │    │  MCP     │  │
-│   │  (api_key)  │    │  (JWT)       │    │  Server  │  │
-│   └──────┬──────┘    └──────┬───────┘    └────┬─────┘  │
-│          │                  │                  │        │
-│          └──────────────────┴──────────────────┘        │
-│                             │                           │
-│                    ┌────────▼────────┐                  │
-│                    │   Core Service  │                  │
-│                    │ Orders│Catalog  │                  │
-│                    └────────┬────────┘                  │
-│                             │                           │
-│                    ┌────────▼────────┐                  │
-│                    │  Webhook Queue  │                  │
-│                    │  (retry logic)  │                  │
-│                    └────────┬────────┘                  │
-└─────────────────────────────┼───────────────────────────┘
-                              │ webhook dispatch
-              ┌───────────────┼───────────────┐
-              ▼               ▼               ▼
-         Padaria A       Padaria B       Padaria C
-       (webhook_url)   (webhook_url)   (webhook_url)
-
-
-MCP clients (Claude Desktop, bots, agents)
-    │
-    │  MCP protocol (stdio)
-    ▼
-MCP Server → calls internal models → triggers order flow above
+```bash
+claude mcp add --transport http pao-nosso http://localhost:3000/mcp --header "X-API-Key: cpk_demo_acme_00000000000000000000000000000000000"
 ```
 
----
+Then ask something like:
 
-## Tech Stack
+> Compare the price of pão de queijo across the bakeries and order 30 from the cheapest one for tomorrow's breakfast.
 
-| Layer | Technology |
-|---|---|
-| Runtime | Node.js + TypeScript |
-| Framework | Express |
-| Database | PostgreSQL + Prisma ORM |
-| Auth | JWT (companies) + API Key (bakeries + MCP) |
-| Queue | AWS SQS (FIFO) |
-| Async jobs | Webhook dispatch, e-mail |
-| MCP | `@modelcontextprotocol/sdk` |
-| Notifications | Discord.js |
-| Validation | Zod |
-| Tests | Jest + Supertest |
-
----
-
-## How Bakeries Integrate
-
-Bakeries integrate **with the platform** (not the other way around):
-
-1. Bakery calls `POST /v1/bakeries/register` and receives an `api_key`
-2. Bakery uses `x-api-key` header to manage their product catalog via the API
-3. Bakery registers a `webhook_url` on their profile
-4. When an order is placed that includes their products, the platform dispatches a webhook to that URL
-5. Bakery responds with `HTTP 200` to acknowledge receipt
-6. Failed deliveries are retried with exponential backoff (3 attempts: immediate → 1 min → 5 min)
-
----
-
-## Order Flow
-
-```
-Company (or AI agent via MCP) places order  ←── before daily cutoff (default: 09:00)
-    │
-    ▼
-System validates availability and creates Order
-    │
-    ▼
-Order split by bakery → one BakeryDispatch record per bakery involved
-    │
-    ▼
-Webhook dispatcher job fires for each BakeryDispatch:
-    ├── POST to bakery's webhook_url with HMAC-SHA256 signature
-    ├── 200 response → dispatch.status = delivered
-    └── error / timeout → retry queue (exponential backoff, max 3 attempts)
-    │
-    ▼
-Order status updated automatically:
-    all delivered → confirmed
-    some failed   → partial
-    all failed    → failed
-```
-
----
-
-## MCP Server
-
-The MCP server (`src/mcp/server.ts`) connects AI assistants directly to the ordering platform. It authenticates with a `CompanyApiKey` and exposes 8 tools:
-
-### Tools Reference
-
-| Tool | Type | Description |
-|---|---|---|
-| `list_bakeries` | Read | List active bakeries with product count |
-| `list_products` | Read | Browse products with filters (bakery, search, unit) |
-| `compare_product` | Read | Find products by name across all bakeries, sorted by price |
-| `get_order` | Read | Full order details including per-bakery dispatch status |
-| `list_orders` | Read | Company order history with date/status filters |
-| `get_today_order` | Read | Today's order or null (prevents duplicate orders) |
-| `place_order` | Write | Place an order (validates cutoff, records `placed_via: mcp`) |
-| `cancel_order` | Write | Cancel a pending order before cutoff |
-
-### Claude Desktop Config
+Clients that only speak stdio, such as Claude Desktop with a local config, can connect through [mcp-remote](https://www.npmjs.com/package/mcp-remote):
 
 ```json
 {
   "mcpServers": {
     "pao-nosso": {
-      "command": "node",
-      "args": ["/path/to/pao_nosso_backend/dist/mcp/server.js"],
-      "env": {
-        "PAO_NOSSO_API_KEY": "cpk_your_company_api_key_here",
-        "POSTGRES_URL": "postgresql://user:pass@host/pao_nosso",
-        "SALT_PASSWORD": "your-salt",
-        "ORDER_CUTOFF_HOUR": "9"
-      }
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://localhost:3000/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+      "env": { "AUTH_HEADER": "Bearer cpk_demo_acme_00000000000000000000000000000000000" }
     }
   }
 }
 ```
 
-### Automated Bot Example
+### MCP tools
 
-```typescript
-// Bot interno da empresa (roda às 08:30 todo dia útil)
-const result = await claude.message({
-  system:
-    "Você gerencia pedidos de café da manhã da Acme Ltda. " +
-    "Todo dia, peça 25 pães de queijo da padaria mais barata disponível. " +
-    "Verifique se já existe um pedido para hoje antes de criar um novo.",
-  tools: mcpClient.getTools(),
-});
-```
+| Tool                 | What it does                                                                |
+| -------------------- | --------------------------------------------------------------------------- |
+| `get_ordering_rules` | Today's date, cutoff, valid delivery dates and the spending cap of this key |
+| `list_bakeries`      | Active bakeries and how many products each one has                          |
+| `search_products`    | Search the catalog by name, bakery or unit                                  |
+| `compare_prices`     | The same product across bakeries, cheapest first                            |
+| `place_order`        | Order for a delivery date. Accepts an idempotency key                       |
+| `list_orders`        | Order history with filters                                                  |
+| `get_order`          | Order details, including webhook status per bakery                          |
+| `get_todays_orders`  | Orders for delivery today                                                   |
+| `cancel_order`       | Cancel before the cutoff and notify the bakeries                            |
 
-### Example Interaction
+The MCP server is stateless (Streamable HTTP): each request creates a server bound to the company that owns the API key. Agents never get database credentials, and revoking the key cuts access immediately.
 
-```
-User: Compare o preço do pão de queijo entre as padarias e peça
-      30 unidades da mais barata para amanhã.
+## REST API
 
-Claude: [chama compare_product({ product_name: "pão de queijo" })]
-        Encontrei 3 opções:
-        1. Padaria Pão de Mel: R$ 3,20/un
-        2. Confeitaria Dona Rosa: R$ 3,50/un
-        3. Forno & Cia: R$ 3,80/un
-
-        [chama place_order({ delivery_date: "2025-05-15", items: [{ product_id: "...", quantity: 30 }] })]
-
-        Pedido #ffff0001 criado na Padaria Pão de Mel.
-        Total: R$ 96,00. A padaria será notificada via webhook.
-```
-
----
-
-## Webhook Payload
-
-Payload sent to bakeries when an order is placed:
+All routes are under `/v1`. Successful responses wrap the result in `data` (lists also return `meta` with pagination). Errors use [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details with a stable `code`:
 
 ```json
 {
-  "event": "order.placed",
-  "timestamp": "2025-05-14T09:00:00Z",
-  "order_id": "ffff0001-ffff-ffff-ffff-ffffffffffff",
-  "placed_via": "mcp",
-  "delivery_date": "2025-05-14",
-  "company": {
-    "id": "cccc0001-cccc-cccc-cccc-cccccccccccc",
-    "name": "Acme Tecnologia Ltda"
-  },
-  "items": [
-    {
-      "product_id": "bbbb0001-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
-      "product_name": "Pão de Queijo",
-      "quantity": 20,
-      "unit_price": 3.50,
-      "subtotal": 70.00
+  "type": "about:blank",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "code": "cutoff_passed",
+  "detail": "Orders for 2026-11-03 closed at 09:00 (America/Sao_Paulo)."
+}
+```
+
+| Method                  | Route                                                 | Who                 | Purpose                                                        |
+| ----------------------- | ----------------------------------------------------- | ------------------- | -------------------------------------------------------------- |
+| `POST`                  | `/companies`                                          | Public              | Sign up a company and its admin user                           |
+| `POST`                  | `/auth/login`                                         | Public              | Log in, returns a JWT                                          |
+| `GET`                   | `/me`                                                 | Company user        | Current user and company                                       |
+| `POST` `GET` `DELETE`   | `/api-keys`, `/api-keys/:id`                          | Company admin       | Create, list and revoke agent API keys                         |
+| `POST`                  | `/orders`                                             | Company user or key | Place an order (`Idempotency-Key` optional)                    |
+| `GET`                   | `/orders`, `/orders/:id`                              | Company user or key | Order history and details                                      |
+| `GET`                   | `/orders/today`, `/orders/rules`                      | Company user or key | Today's orders, ordering rules                                 |
+| `POST`                  | `/orders/:id/cancel`                                  | Company user or key | Cancel before the cutoff                                       |
+| `GET`                   | `/products`, `/products/:id`                          | Public              | Catalog                                                        |
+| `GET`                   | `/products/compare?name=`                             | Public              | Compare a product across bakeries                              |
+| `GET`                   | `/bakeries`, `/bakeries/:id`                          | Public              | Bakeries (no contact or webhook details)                       |
+| `POST`                  | `/bakeries`                                           | Public              | Register a bakery, returns its API key and webhook secret once |
+| `GET` `PATCH` `DELETE`  | `/bakeries/me`                                        | Bakery              | Profile, webhook URL, deactivation                             |
+| `POST`                  | `/bakeries/me/api-key`, `/bakeries/me/webhook-secret` | Bakery              | Rotate credentials                                             |
+| `POST` `PATCH` `DELETE` | `/bakeries/me/products[/:id]`                         | Bakery              | Manage the catalog                                             |
+| `GET`                   | `/bakeries/me/orders`                                 | Bakery              | Orders with this bakery's items (fallback to webhooks)         |
+
+Company routes accept a JWT (`Authorization: Bearer <token>`) or a company API key (`X-API-Key: cpk_…`). Bakery routes take `X-API-Key: bak_…`.
+
+```bash
+TOKEN=$(curl -s localhost:3000/v1/auth/login -H 'content-type: application/json' \
+  -d '{"email":"joao@acme.example","password":"demo-password-123"}' | jq -r .data.token)
+
+curl -s localhost:3000/v1/orders -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -H 'idempotency-key: breakfast-2026-11-03' \
+  -d '{"deliveryDate":"2026-11-03","items":[{"productId":"<id from /v1/products>","quantity":30}]}'
+```
+
+## Webhooks
+
+Each bakery receives a `POST` to its webhook URL:
+
+```http
+POST /webhooks HTTP/1.1
+Content-Type: application/json
+X-Pao-Nosso-Event: order.placed
+X-Pao-Nosso-Delivery-Id: 7330dfca-c7b9-4692-9933-39c2cd017629
+X-Pao-Nosso-Attempt: 1
+X-Pao-Nosso-Signature: t=1793669988,v1=5f0c…
+
+{
+  "id": "7330dfca-c7b9-4692-9933-39c2cd017629",
+  "type": "order.placed",
+  "createdAt": "2026-11-03T01:39:48.213Z",
+  "data": {
+    "order": {
+      "id": "17f34ef0-86bd-4490-b131-9d29938649b2",
+      "deliveryDate": "2026-11-03",
+      "placedVia": "mcp",
+      "company": { "id": "…", "name": "Acme Tecnologia" },
+      "items": [{ "productId": "…", "name": "Pão de Queijo", "unit": "un", "quantity": 30, "unitPrice": "2.50", "subtotal": "75.00" }],
+      "total": "75.00"
     }
-  ],
-  "total": 70.00
+  }
 }
 ```
 
-### HMAC Signature Verification
+To verify a webhook, compute `HMAC-SHA256(webhookSecret, "<t>.<raw body>")`, compare it with `v1` in constant time and reject timestamps older than five minutes. [`verifySignature`](src/modules/webhooks/signature.ts) is a reference implementation, and the [demo receiver](scripts/demo-bakery.ts) uses it.
 
-Every webhook request includes a `X-Pao-Nosso-Signature` header. Bakeries should verify it:
+- Delivery is at least once. Use `id` to ignore duplicates.
+- Any `2xx` counts as delivered. Anything else, or no answer within 10 seconds, is retried after about 30s, 1m, 2m, 4m and 8m (`WEBHOOK_MAX_ATTEMPTS`, default 6). After the last attempt the delivery is marked as failed and an alert goes to `ALERT_WEBHOOK_URL`.
+- Redirects are not followed.
+- `GET /v1/bakeries/me/orders` lists the same orders, for bakeries that prefer polling or need to reconcile after an outage.
 
-```typescript
-import crypto from 'crypto';
+## Design decisions
 
-function verifySignature(rawBody: string, secret: string, header: string): boolean {
-  const expected = 'sha256=' + crypto
-    .createHmac('sha256', secret)
-    .update(rawBody)
-    .digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(header));
-}
-```
+**An outbox table instead of a message broker.** An order and its notifications must be saved together: writing to the database and then to a queue can lose the message if the second step fails. Keeping both in one PostgreSQL transaction removes that gap, and `SKIP LOCKED` makes Postgres a reliable queue at this scale. A broker such as SQS can later carry the messages without changing that guarantee.
 
----
+**Stateless MCP over HTTP.** Agents connect to the running API with an API key, the same way any other client does. There is no session state to share between instances, and each key only reaches its own company's data.
 
-## API Overview
+**Authorization comes from credentials, never from the URL.** Company routes read the company from the token or key (`/api-keys`, not `/companies/:id/api-keys`), and bakery routes use `/bakeries/me`. There is no id to tamper with.
 
-### Bakery API (authenticated with `x-api-key`)
+**Money as strings.** `0.1 + 0.2` is not `0.3` in JavaScript. Prices are `Decimal` in the database and in the code, and leave the API as strings with two decimals.
 
-| Method | Route | Description |
-|---|---|---|
-| `POST` | `/v1/bakeries/register` | Self-register → receive `api_key` |
-| `GET` | `/v1/bakeries` | List active bakeries |
-| `GET` | `/v1/bakeries/:id` | Bakery details |
-| `PUT` | `/v1/bakeries/:id` | Update own profile |
-| `POST` | `/v1/bakeries/:id/products` | Create product |
-| `PUT` | `/v1/bakeries/:id/products/:id` | Update product |
-| `DELETE` | `/v1/bakeries/:id/products/:id` | Deactivate product |
+## Configuration
 
-### Company API (authenticated with JWT)
+Every variable is documented in [.env.example](.env.example) and validated at startup, so the process refuses to start with a weak or missing secret. The ones that matter in production: `JWT_SECRET` and `API_KEY_PEPPER` (32+ random characters), `WEBHOOK_ALLOW_PRIVATE_URLS=false`, `TRUST_PROXY` when running behind a load balancer, and `ALERT_WEBHOOK_URL`.
 
-| Method | Route | Description |
-|---|---|---|
-| `POST` | `/v1/companies/register` | Self-register → receive JWT |
-| `POST` | `/v1/companies/login` | Login → JWT |
-| `GET` | `/v1/companies/me` | Logged-in user info |
-| `POST` | `/v1/companies/:id/api-keys` | Create API key (for MCP) |
-| `GET` | `/v1/companies/:id/api-keys` | List API keys |
-| `DELETE` | `/v1/companies/:id/api-keys/:keyId` | Revoke API key |
-| `POST` | `/v1/orders` | Place order |
-| `GET` | `/v1/orders` | List orders |
-| `GET` | `/v1/orders/today` | Today's order |
-| `GET` | `/v1/orders/:id` | Order details |
-| `DELETE` | `/v1/orders/:id` | Cancel order |
-
-### Public API
-
-| Method | Route | Description |
-|---|---|---|
-| `GET` | `/v1/products` | Browse all products |
-| `GET` | `/v1/products/compare?name=...` | Compare prices across bakeries |
-| `GET` | `/v1/products/:id` | Product details |
-
----
-
-## Retry & Failure Handling
-
-The webhook dispatcher uses exponential backoff managed by the SQS queue:
-
-| Attempt | Delay | On failure |
-|---|---|---|
-| 1st | Immediate | Retry |
-| 2nd | 1 minute | Retry |
-| 3rd | 5 minutes | Mark as `failed`, notify Discord |
-
-When a bakery dispatch fails permanently, the order status is updated to:
-- `partial` — if at least one bakery received the order
-- `failed` — if all bakeries failed
-
----
-
-## Local Development
-
-> See the **[Quick Start](#quick-start-demo)** section at the top for the fastest path. The steps below cover the full setup.
-
-### 1. Clone and install
+## Tests
 
 ```bash
-git clone https://github.com/your-user/pao-nosso-backend
-cd pao-nosso-backend
-npm install
+npm test            # unit and integration tests (uses the pao_nosso_test database from docker compose)
+npm run test:unit   # no database needed
+npm run typecheck && npm run lint
 ```
 
-### 2. Configure environment
+Integration tests run against a real PostgreSQL database, applying the migrations and truncating tables between tests. They refuse to run against a database whose name does not end with `_test`. Set `TEST_DATABASE_URL` to use another server.
 
-Copy `.env.example` — all demo values are already filled in (Docker PostgreSQL, dummy AWS/email):
-```bash
-cp .env.example .env
+## Project structure
+
+```text
+src/
+  app.ts, server.ts       Express app and HTTP server
+  worker.ts               Webhook delivery worker
+  config/env.ts           Environment validation
+  lib/                    Shared helpers: money, time zones, CNPJ, passwords, API keys, errors
+  middleware/             Authentication, rate limiting, error handling
+  modules/
+    bakeries/ products/ companies/ api-keys/ orders/   Routes and services per domain
+    webhooks/             Outbox dispatcher, signatures, SSRF guard, retry policy
+  mcp/                    MCP server and its HTTP endpoint
+prisma/                   Schema, migrations, seed and demo data
+scripts/demo-bakery.ts    Local webhook receiver for the demo
+test/                     Unit and integration tests
 ```
 
-To use a local PostgreSQL instead of Docker, update only `POSTGRES_URL` in `.env`.
+## Roadmap
 
-### 3. Start the database
+- OpenAPI spec generated from the Zod schemas
+- Dockerfile and a CI pipeline
+- OAuth for MCP clients, so each person approves the agent instead of sharing a key
+- Accent-insensitive search (`pao de queijo` finding `pão de queijo`)
+- Bakeries accepting or rejecting an order through the API
 
-```bash
-docker compose up -d
-```
+## License
 
-Or point `POSTGRES_URL` in `.env` to an existing PostgreSQL 14+ instance.
-
-### 4. Create tables and seed demo data
-
-```bash
-npm run db:setup        # prisma db push + prisma db seed
-```
-
-To reset and re-seed at any time:
-```bash
-npm run db:reset
-```
-
-### 5. Run the API
-
-```bash
-npm run dev
-# → http://localhost:3000
-```
-
-### 6. Run the MCP server (separate terminal)
-
-```bash
-npm run build
-node dist/mcp/server.js
-```
-
-### 7. Run tests
-
-```bash
-npm test
-npm run test:coverage
-```
-
-### Cron Jobs
-
-The queue is processed by hitting two endpoints (e.g., via a cron service):
-
-```
-GET /cron-jobs?token=YOUR_CRON_SECRET              # processes main queue
-GET /cron-jobs-contingency?token=YOUR_CRON_SECRET  # retries failed jobs
-```
+[MIT](LICENSE)
