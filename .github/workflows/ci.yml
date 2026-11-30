@@ -34,6 +34,12 @@ jobs:
       - run: npm run format:check
       - run: npm run lint
       - run: npm run typecheck
+      - name: OpenAPI file matches the code
+        run: npm run openapi:check
+        env:
+          DATABASE_URL: postgresql://unused@localhost/unused
+          JWT_SECRET: ci-only-secret-with-at-least-32-characters
+          API_KEY_PEPPER: ci-only-pepper-with-at-least-32-characters
       - run: npm test
       - run: npm run build
       - name: No known high-severity vulnerabilities in production dependencies

@@ -47,7 +47,7 @@ describe('authorization', () => {
 
         const response = await api()
             .get('/v1/api-keys')
-            .set('authorization', `Bearer ${login.body.data.token}`)
+            .set('authorization', `Bearer ${login.body.data.accessToken}`)
             .expect(403);
         expect(response.body.code).toBe('forbidden');
     });

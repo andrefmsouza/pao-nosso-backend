@@ -17,7 +17,9 @@ export const notFoundHandler: RequestHandler = (req, res) => {
 
 export const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
     if (error instanceof AppError) {
-        if (error.status === 401) res.set('www-authenticate', 'Bearer realm="pao-nosso"');
+        // Routes may set a more specific challenge (the MCP endpoint points to its OAuth metadata)
+        if (error.status === 401 && !res.get('www-authenticate'))
+            res.set('www-authenticate', 'Bearer realm="pao-nosso"');
         return sendProblem(
             res,
             error.status,

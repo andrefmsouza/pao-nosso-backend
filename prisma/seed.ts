@@ -5,9 +5,10 @@ import { apiKeyPrefix, hashApiKey } from '../src/lib/api-keys.js';
 import { withCheckDigits } from '../src/lib/cnpj.js';
 import { toMoney } from '../src/lib/money.js';
 import { hashPassword } from '../src/lib/password.js';
+import { searchKey } from '../src/lib/search.js';
 import { addDays, dateInZone, toDateColumn, zonedTimeToUtc } from '../src/lib/time.js';
 import { orderPlacedPayload, type OrderLine } from '../src/modules/webhooks/events.js';
-import { DEMO_BAKERIES, DEMO_BAKERY_PORT, DEMO_COMPANIES, DEMO_PASSWORD } from './demo-data.js';
+import { DEMO_ADMIN, DEMO_BAKERIES, DEMO_BAKERY_PORT, DEMO_COMPANIES, DEMO_PASSWORD } from './demo-data.js';
 
 const prisma = new PrismaClient();
 
@@ -24,7 +25,7 @@ function seededRandom(seed: number) {
 async function main() {
     if (env.NODE_ENV === 'production') throw new Error('Refusing to seed a production database.');
 
-    await prisma.$executeRaw`TRUNCATE rate_limit_counters, webhook_deliveries, order_items, orders, company_api_keys, company_users, companies, products, bakeries CASCADE`;
+    await prisma.$executeRaw`TRUNCATE oauth_tokens, oauth_authorizations, oauth_grants, oauth_clients, email_messages, refresh_tokens, user_tokens, platform_admins, order_fulfillments, rate_limit_counters, webhook_deliveries, order_items, orders, company_api_keys, company_users, companies, products, bakeries CASCADE`;
 
     const bakeries = [];
     for (const demo of DEMO_BAKERIES) {
@@ -33,12 +34,16 @@ async function main() {
                 name: demo.name,
                 cnpj: withCheckDigits(demo.cnpjBase),
                 email: demo.email,
+                searchName: searchKey(demo.name),
+                status: 'approved',
+                reviewedAt: new Date(),
                 apiKeyHash: hashApiKey(demo.apiKey),
                 webhookSecret: demo.webhookSecret,
                 webhookUrl: `http://localhost:${DEMO_BAKERY_PORT}/bakeries/${demo.slug}/webhooks`,
                 products: {
                     create: demo.products.map(([name, description, price, unit]) => ({
                         name,
+                        searchName: searchKey(name),
                         description,
                         price,
                         unit,
@@ -55,7 +60,9 @@ async function main() {
     const companies = [];
     for (const demo of DEMO_COMPANIES) {
         const users = [];
-        for (const user of demo.users) users.push({ ...user, passwordHash: await hashPassword(DEMO_PASSWORD) });
+        for (const user of demo.users) {
+            users.push({ ...user, passwordHash: await hashPassword(DEMO_PASSWORD), emailVerifiedAt: new Date() });
+        }
         const company = await prisma.company.create({
             data: {
                 name: demo.name,
@@ -150,6 +157,14 @@ async function main() {
                             })),
                         ),
                     },
+                    fulfillments: {
+                        create: [...linesByBakery].map(([bakeryId, lines]) => ({
+                            bakeryId,
+                            subtotal: lines.reduce((sum, line) => sum.add(line.subtotal), toMoney(0)),
+                            status: 'accepted' as const,
+                            respondedAt: createdAt,
+                        })),
+                    },
                     deliveries: {
                         create: [...linesByBakery].map(([bakeryId, lines], index) => {
                             const deliveryId = randomUUID();
@@ -183,6 +198,11 @@ async function main() {
         }
     }
     console.log(`Created ${orderCount} past orders`);
+
+    await prisma.platformAdmin.create({
+        data: { ...DEMO_ADMIN, passwordHash: await hashPassword(DEMO_PASSWORD) },
+    });
+    console.log(`Created platform admin ${DEMO_ADMIN.email}`);
     console.log(`\nDemo users log in with the password "${DEMO_PASSWORD}". API keys are listed in the README.`);
 }
 

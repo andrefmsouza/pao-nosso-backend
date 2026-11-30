@@ -2,6 +2,7 @@
 
 export const DEMO_PASSWORD = 'demo-password-123';
 export const DEMO_BAKERY_PORT = 4000;
+export const DEMO_ADMIN = { name: 'Platform Admin', email: 'admin@paonosso.example' };
 
 export interface DemoBakery {
     slug: string;

@@ -57,7 +57,10 @@ describe('company sign-up and login', () => {
             .post('/v1/auth/login')
             .send({ email: company.email, password: 'correct-horse-battery' })
             .expect(200);
-        expect(ok.body.data.token).toEqual(expect.any(String));
+        expect(ok.body.data).toMatchObject({
+            accessToken: expect.any(String),
+            refreshToken: expect.stringMatching(/^rt_/),
+        });
 
         const wrong = await api().post('/v1/auth/login').send({ email: company.email, password: 'nope' }).expect(401);
         expect(wrong.body.detail).toBe('Wrong e-mail or password.');

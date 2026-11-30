@@ -44,24 +44,66 @@ enum ProductUnit {
   slice
 }
 
+/// New bakeries wait for a platform admin before they can sell
+enum BakeryStatus {
+  pending
+  approved
+  rejected
+  suspended
+}
+
+/// Each bakery's answer to its part of an order
+enum FulfillmentStatus {
+  awaiting
+  accepted
+  rejected
+}
+
+enum UserTokenPurpose {
+  verify_email
+  invitation
+  password_reset
+}
+
+enum EmailStatus {
+  pending
+  processing
+  sent
+  failed
+}
+
+enum OAuthTokenKind {
+  access
+  refresh
+}
+
 model Bakery {
-  id            String   @id @default(uuid()) @db.Uuid
+  id            String       @id @default(uuid()) @db.Uuid
   name          String
-  cnpj          String   @unique
-  email         String   @unique
+  cnpj          String       @unique
+  email         String       @unique
   /// HMAC-SHA256 of the API key. The raw key is shown only once, when it is created.
-  apiKeyHash    String   @unique @map("api_key_hash")
-  webhookUrl    String?  @map("webhook_url")
+  apiKeyHash    String       @unique @map("api_key_hash")
+  webhookUrl    String?      @map("webhook_url")
   /// Used to sign webhooks, so it has to be stored in a recoverable form.
-  webhookSecret String   @map("webhook_secret")
-  active        Boolean  @default(true)
-  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  webhookSecret String       @map("webhook_secret")
+  /// Name without accents, in lower case, for search
+  searchName    String       @map("search_name")
+  status        BakeryStatus @default(pending)
+  /// Reason given by the platform when it rejects or suspends the bakery
+  statusReason  String?      @map("status_reason")
+  reviewedAt    DateTime?    @map("reviewed_at") @db.Timestamptz(3)
+  /// Turned off by the bakery itself
+  active        Boolean      @default(true)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  products   Product[]
-  orderItems OrderItem[]
-  deliveries WebhookDelivery[]
+  products     Product[]
+  orderItems   OrderItem[]
+  deliveries   WebhookDelivery[]
+  fulfillments OrderFulfillment[]
 
+  @@index([status])
   @@map("bakeries")
 }
 
@@ -69,6 +111,8 @@ model Product {
   id          String      @id @default(uuid()) @db.Uuid
   bakeryId    String      @map("bakery_id") @db.Uuid
   name        String
+  /// Name without accents, in lower case: "pao de queijo" finds "Pão de Queijo"
+  searchName  String      @map("search_name")
   description String?
   price       Decimal     @db.Decimal(10, 2)
   unit        ProductUnit @default(un)
@@ -81,6 +125,7 @@ model Product {
   orderItems OrderItem[]
 
   @@index([bakeryId])
+  @@index([searchName(ops: raw("gin_trgm_ops"))], type: Gin)
   @@map("products")
 }
 
@@ -101,21 +146,25 @@ model Company {
 }
 
 model CompanyUser {
-  id           String          @id @default(uuid()) @db.Uuid
-  companyId    String          @map("company_id") @db.Uuid
-  name         String
-  email        String          @unique
-  /// scrypt hash with a per-user salt (see src/lib/password.ts)
-  passwordHash String          @map("password_hash")
-  role         CompanyUserRole @default(member)
-  active       Boolean         @default(true)
+  id              String          @id @default(uuid()) @db.Uuid
+  companyId       String          @map("company_id") @db.Uuid
+  name            String
+  email           String          @unique
+  /// scrypt hash with a per-user salt (see src/lib/password.ts). Null until an invitation is accepted.
+  passwordHash    String?         @map("password_hash")
+  emailVerifiedAt DateTime?       @map("email_verified_at") @db.Timestamptz(3)
+  role            CompanyUserRole @default(member)
+  active          Boolean         @default(true)
   /// Part of every JWT. Bumping it (logout, password change) invalidates the user's tokens at once.
-  tokenVersion Int             @default(0) @map("token_version")
-  createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt    DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+  tokenVersion    Int             @default(0) @map("token_version")
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  company Company @relation(fields: [companyId], references: [id])
-  orders  Order[]
+  company       Company        @relation(fields: [companyId], references: [id])
+  orders        Order[]
+  tokens        UserToken[]
+  refreshTokens RefreshToken[]
+  oauthGrants   OAuthGrant[]
 
   @@index([companyId])
   @@map("company_users")
@@ -153,6 +202,7 @@ model Order {
   placedVia      PlacedVia   @default(api) @map("placed_via")
   placedByUserId String?     @map("placed_by_user_id") @db.Uuid
   apiKeyId       String?     @map("api_key_id") @db.Uuid
+  oauthGrantId   String?     @map("oauth_grant_id") @db.Uuid
   idempotencyKey String?     @map("idempotency_key")
   /// SHA-256 of the request body, to reject an Idempotency-Key reused with a different order
   requestHash    String?     @map("request_hash")
@@ -161,11 +211,13 @@ model Order {
   createdAt      DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  company      Company           @relation(fields: [companyId], references: [id])
-  placedByUser CompanyUser?      @relation(fields: [placedByUserId], references: [id])
-  apiKey       CompanyApiKey?    @relation(fields: [apiKeyId], references: [id])
+  company      Company            @relation(fields: [companyId], references: [id])
+  placedByUser CompanyUser?       @relation(fields: [placedByUserId], references: [id])
+  apiKey       CompanyApiKey?     @relation(fields: [apiKeyId], references: [id])
+  oauthGrant   OAuthGrant?        @relation(fields: [oauthGrantId], references: [id])
   items        OrderItem[]
   deliveries   WebhookDelivery[]
+  fulfillments OrderFulfillment[]
 
   @@unique([companyId, idempotencyKey])
   @@index([companyId, deliveryDate])
@@ -227,4 +279,164 @@ model RateLimitCounter {
 
   @@index([resetAt])
   @@map("rate_limit_counters")
+}
+
+/// The part of an order that belongs to one bakery, and that bakery's answer to it.
+model OrderFulfillment {
+  orderId         String            @map("order_id") @db.Uuid
+  bakeryId        String            @map("bakery_id") @db.Uuid
+  subtotal        Decimal           @db.Decimal(10, 2)
+  status          FulfillmentStatus @default(awaiting)
+  rejectionReason String?           @map("rejection_reason")
+  respondedAt     DateTime?         @map("responded_at") @db.Timestamptz(3)
+
+  order  Order  @relation(fields: [orderId], references: [id])
+  bakery Bakery @relation(fields: [bakeryId], references: [id])
+
+  @@id([orderId, bakeryId])
+  @@index([bakeryId, status])
+  @@map("order_fulfillments")
+}
+
+/// People who run the platform (they approve bakeries). Created with `npm run admin:create`.
+model PlatformAdmin {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  tokenVersion Int      @default(0) @map("token_version")
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("platform_admins")
+}
+
+/// Single-use tokens sent by e-mail. Only their HMAC is stored.
+model UserToken {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @map("user_id") @db.Uuid
+  purpose   UserTokenPurpose
+  tokenHash String           @unique @map("token_hash")
+  expiresAt DateTime         @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime?        @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user CompanyUser @relation(fields: [userId], references: [id])
+
+  @@index([userId, purpose])
+  @@map("user_tokens")
+}
+
+/// Rotating refresh tokens. The tokens of one login share a family: reusing a rotated token ends the family.
+model RefreshToken {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @map("user_id") @db.Uuid
+  familyId        String    @map("family_id") @db.Uuid
+  tokenHash       String    @unique @map("token_hash")
+  expiresAt       DateTime  @map("expires_at") @db.Timestamptz(3)
+  /// The login itself ends at this point, however often it is refreshed
+  familyExpiresAt DateTime  @map("family_expires_at") @db.Timestamptz(3)
+  usedAt          DateTime? @map("used_at") @db.Timestamptz(3)
+  revokedAt       DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user CompanyUser @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+/// E-mail outbox: written in the same transaction as the change, sent by the worker.
+model EmailMessage {
+  id            String      @id @default(uuid()) @db.Uuid
+  to            String
+  subject       String
+  /// Cleared once sent, because messages can hold single-use links
+  text          String?
+  status        EmailStatus @default(pending)
+  attempts      Int         @default(0)
+  nextAttemptAt DateTime    @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  lockedAt      DateTime?   @map("locked_at") @db.Timestamptz(3)
+  sentAt        DateTime?   @map("sent_at") @db.Timestamptz(3)
+  lastError     String?     @map("last_error")
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([status, nextAttemptAt])
+  @@map("email_messages")
+}
+
+/// MCP clients registered through OAuth dynamic client registration. All are public clients that use PKCE.
+model OAuthClient {
+  id        String   @id
+  name      String?
+  /// Client metadata as registered (RFC 7591)
+  metadata  Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  authorizations OAuthAuthorization[]
+  grants         OAuthGrant[]
+
+  @@map("oauth_clients")
+}
+
+/// An authorization request waiting for the user's consent, then the code issued for it.
+model OAuthAuthorization {
+  id            String    @id @default(uuid()) @db.Uuid
+  clientId      String    @map("client_id")
+  redirectUri   String    @map("redirect_uri")
+  codeChallenge String    @map("code_challenge")
+  state         String?
+  resource      String?
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz(3)
+  /// Set when the user approves: the HMAC of the authorization code and the grant it leads to
+  codeHash      String?   @unique @map("code_hash")
+  grantId       String?   @map("grant_id") @db.Uuid
+  usedAt        DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  client OAuthClient @relation(fields: [clientId], references: [id])
+  grant  OAuthGrant? @relation(fields: [grantId], references: [id])
+
+  @@map("oauth_authorizations")
+}
+
+/// A user's consent for one MCP client to order for the company (a "connected app").
+model OAuthGrant {
+  id            String    @id @default(uuid()) @db.Uuid
+  clientId      String    @map("client_id")
+  userId        String    @map("user_id") @db.Uuid
+  /// Spending cap per order, chosen by the user on the consent screen
+  maxOrderTotal Decimal?  @map("max_order_total") @db.Decimal(10, 2)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz(3)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(3)
+
+  client         OAuthClient          @relation(fields: [clientId], references: [id])
+  user           CompanyUser          @relation(fields: [userId], references: [id])
+  authorizations OAuthAuthorization[]
+  tokens         OAuthToken[]
+  orders         Order[]
+
+  @@index([userId])
+  @@map("oauth_grants")
+}
+
+model OAuthToken {
+  id        String         @id @default(uuid()) @db.Uuid
+  grantId   String         @map("grant_id") @db.Uuid
+  kind      OAuthTokenKind
+  tokenHash String         @unique @map("token_hash")
+  resource  String?
+  expiresAt DateTime       @map("expires_at") @db.Timestamptz(3)
+  usedAt    DateTime?      @map("used_at") @db.Timestamptz(3)
+  revokedAt DateTime?      @map("revoked_at") @db.Timestamptz(3)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  grant OAuthGrant @relation(fields: [grantId], references: [id])
+
+  @@index([grantId])
+  @@map("oauth_tokens")
 }

@@ -1,18 +1,18 @@
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
-import { hashPassword } from '../../lib/password.js';
 import { prisma } from '../../lib/prisma.js';
-import type { CompanyUserActor } from '../../middleware/auth.js';
-import { emailSchema, newPasswordSchema } from '../companies/companies.service.js';
+import { emailSchema } from '../../lib/validation.js';
+import { assertVerifiedEmail, type CompanyUserActor } from '../../middleware/auth.js';
+import { revokeAllSessions } from '../auth/sessions.js';
+import { issueUserToken } from '../auth/user-tokens.js';
+import { emails, queueEmail } from '../emails/emails.service.js';
 
 const roleSchema = z.enum(['admin', 'member']);
 
-export const createUserSchema = z.object({
+export const inviteUserSchema = z.object({
     name: z.string().trim().min(2).max(120),
     email: emailSchema,
-    /** Initial password, shared with the person out of band. They should change it at the first login. */
-    password: newPasswordSchema,
     role: roleSchema.default('member'),
 });
 
@@ -27,12 +27,26 @@ const userSelect = {
     email: true,
     role: true,
     active: true,
+    passwordHash: true,
     createdAt: true,
 } satisfies Prisma.CompanyUserSelect;
 
 type UserRow = Prisma.CompanyUserGetPayload<{ select: typeof userSelect }>;
 
-const toUser = (user: UserRow) => ({ ...user, createdAt: user.createdAt.toISOString() });
+/** "invited" until the person accepts the invitation and chooses a password. */
+const toUser = ({ passwordHash, ...user }: UserRow) => ({
+    ...user,
+    status: !user.active ? ('inactive' as const) : passwordHash ? ('active' as const) : ('invited' as const),
+    createdAt: user.createdAt.toISOString(),
+});
+
+/** Admins who can actually log in. An invitation nobody accepted does not keep the company running. */
+const workingAdmins = (companyId: string): Prisma.CompanyUserWhereInput => ({
+    companyId,
+    role: 'admin',
+    active: true,
+    passwordHash: { not: null },
+});
 
 export async function listUsers(actor: CompanyUserActor) {
     const users = await prisma.companyUser.findMany({
@@ -43,27 +57,53 @@ export async function listUsers(actor: CompanyUserActor) {
     return users.map(toUser);
 }
 
-export async function createUser(actor: CompanyUserActor, input: z.infer<typeof createUserSchema>) {
+/** Creates the user without a password and e-mails them a link to choose one (valid for 7 days). */
+export async function inviteUser(actor: CompanyUserActor, input: z.infer<typeof inviteUserSchema>) {
+    assertVerifiedEmail(actor);
     const existing = await prisma.companyUser.findUnique({ where: { email: input.email }, select: { id: true } });
     if (existing) throw conflict('user_exists', 'A user with this e-mail already exists.');
 
-    const user = await prisma.companyUser.create({
-        data: {
-            companyId: actor.companyId,
-            name: input.name,
-            email: input.email,
-            role: input.role,
-            passwordHash: await hashPassword(input.password),
-        },
-        select: userSelect,
+    const user = await prisma.$transaction(async (tx) => {
+        const created = await tx.companyUser.create({
+            data: { companyId: actor.companyId, name: input.name, email: input.email, role: input.role },
+            select: { ...userSelect, company: { select: { name: true } } },
+        });
+        const token = await issueUserToken(tx, created.id, 'invitation');
+        await queueEmail(tx, emails.invitation(created.email, created.name, created.company.name, token));
+        return created;
     });
-    return toUser(user);
+    const { company: _company, ...row } = user;
+    return toUser(row);
+}
+
+/** Sends a new invitation link. The previous one stops working. */
+export async function resendInvitation(actor: CompanyUserActor, id: string): Promise<void> {
+    assertVerifiedEmail(actor);
+    await prisma.$transaction(async (tx) => {
+        const user = await tx.companyUser.findFirst({
+            where: { id, companyId: actor.companyId },
+            select: {
+                id: true,
+                name: true,
+                email: true,
+                active: true,
+                passwordHash: true,
+                company: { select: { name: true } },
+            },
+        });
+        if (!user) throw notFound('User');
+        if (!user.active || user.passwordHash) {
+            throw conflict('not_invited', 'This user is not waiting for an invitation.');
+        }
+        const token = await issueUserToken(tx, user.id, 'invitation');
+        await queueEmail(tx, emails.invitation(user.email, user.name, user.company.name, token));
+    });
 }
 
 /**
- * Changes name, role or access. A company always keeps at least one active admin, so an admin
- * cannot lock everyone out by demoting or deactivating the last one (themselves included).
- * Deactivation and role changes take effect on the user's next request.
+ * Changes name, role or access. A company always keeps at least one admin who can log in, so an
+ * admin cannot lock everyone out by demoting or deactivating the last one (themselves included).
+ * Deactivation ends every session of the user; role changes apply on their next request.
  */
 export async function updateUser(actor: CompanyUserActor, id: string, input: z.infer<typeof updateUserSchema>) {
     const user = await prisma.$transaction(async (tx) => {
@@ -72,30 +112,20 @@ export async function updateUser(actor: CompanyUserActor, id: string, input: z.i
 
         const current = await tx.companyUser.findFirst({
             where: { id, companyId: actor.companyId },
-            select: { role: true, active: true },
+            select: { role: true, active: true, passwordHash: true },
         });
         if (!current) throw notFound('User');
 
-        const losesAdmin =
-            current.role === 'admin' && current.active && (input.role === 'member' || input.active === false);
-        if (losesAdmin) {
-            const admins = await tx.companyUser.count({
-                where: { companyId: actor.companyId, role: 'admin', active: true },
-            });
+        const isWorkingAdmin = current.role === 'admin' && current.active && current.passwordHash !== null;
+        if (isWorkingAdmin && (input.role === 'member' || input.active === false)) {
+            const admins = await tx.companyUser.count({ where: workingAdmins(actor.companyId) });
             if (admins <= 1) {
                 throw unprocessable('last_admin', 'The company needs at least one active admin.');
             }
         }
 
-        return tx.companyUser.update({
-            where: { id },
-            data: {
-                ...input,
-                // Deactivation also signs the user out of any session that survives reactivation
-                ...(input.active === false && { tokenVersion: { increment: 1 } }),
-            },
-            select: userSelect,
-        });
+        if (input.active === false && current.active) await revokeAllSessions(tx, id);
+        return tx.companyUser.update({ where: { id }, data: input, select: userSelect });
     });
     return toUser(user);
 }

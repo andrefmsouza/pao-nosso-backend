@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { env } from '../../src/config/env.js';
 import { prisma } from '../../src/lib/prisma.js';
-import { api, createApiKey, createCompany, PASSWORD } from './helpers.js';
+import { api, createApiKey, createCompany, PASSWORD, tokenFromLatestEmail } from './helpers.js';
 
 const NEW_PASSWORD = 'another-long-password';
 
@@ -9,10 +9,13 @@ async function addMember(adminAuth: string, email: string, role: 'admin' | 'memb
     const response = await api()
         .post('/v1/users')
         .set('authorization', adminAuth)
-        .send({ name: 'Team Member', email, password: NEW_PASSWORD, role })
+        .send({ name: 'Team Member', email, role })
         .expect(201);
-    const login = await api().post('/v1/auth/login').send({ email, password: NEW_PASSWORD }).expect(200);
-    return { id: response.body.data.id as string, auth: `Bearer ${login.body.data.token as string}` };
+    const session = await api()
+        .post('/v1/auth/accept-invitation')
+        .send({ token: await tokenFromLatestEmail(email), password: NEW_PASSWORD })
+        .expect(200);
+    return { id: response.body.data.id as string, auth: `Bearer ${session.body.data.accessToken as string}` };
 }
 
 describe('sessions', () => {
@@ -23,7 +26,7 @@ describe('sessions', () => {
         await api().post('/v1/auth/logout').set('authorization', company.auth).expect(204);
 
         await api().get('/v1/me').set('authorization', company.auth).expect(401);
-        await api().get('/v1/me').set('authorization', `Bearer ${second.body.data.token}`).expect(401);
+        await api().get('/v1/me').set('authorization', `Bearer ${second.body.data.accessToken}`).expect(401);
     });
 
     it('changing the password needs the current one and signs out other sessions', async () => {
@@ -43,7 +46,7 @@ describe('sessions', () => {
             .expect(200);
 
         await api().get('/v1/me').set('authorization', company.auth).expect(401);
-        await api().get('/v1/me').set('authorization', `Bearer ${changed.body.data.token}`).expect(200);
+        await api().get('/v1/me').set('authorization', `Bearer ${changed.body.data.accessToken}`).expect(200);
         await api().post('/v1/auth/login').send({ email: company.email, password: PASSWORD }).expect(401);
         await api().post('/v1/auth/login').send({ email: company.email, password: NEW_PASSWORD }).expect(200);
     });

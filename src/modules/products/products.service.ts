@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { notFound } from '../../lib/errors.js';
 import { formatMoney, moneySchema } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
+import { searchKey } from '../../lib/search.js';
 import { pageMeta, paginationSchema } from '../../lib/validation.js';
 
 const unitSchema = z.enum(['un', 'kg', 'slice']);
@@ -50,15 +51,18 @@ type ProductRow = Prisma.ProductGetPayload<{ select: typeof productSelect }>;
 
 const toProduct = (product: ProductRow) => ({ ...product, price: formatMoney(product.price) });
 
-/** Products customers can order: active, from an active bakery. */
-const available: Prisma.ProductWhereInput = { active: true, bakery: { active: true } };
+/** Products customers can order: active, from an active bakery the platform approved. */
+export const available: Prisma.ProductWhereInput = { active: true, bakery: { active: true, status: 'approved' } };
+
+/** Accent- and case-insensitive: "pao de queijo" finds "Pão de Queijo". */
+const nameMatches = (text: string): Prisma.ProductWhereInput => ({ searchName: { contains: searchKey(text) } });
 
 export async function listProducts({ bakeryId, search, unit, ...pagination }: z.infer<typeof listProductsSchema>) {
     const where: Prisma.ProductWhereInput = {
         ...available,
         ...(bakeryId && { bakeryId }),
         ...(unit && { unit }),
-        ...(search && { name: { contains: search, mode: 'insensitive' } }),
+        ...(search && nameMatches(search)),
     };
     const [rows, total] = await prisma.$transaction([
         prisma.product.findMany({
@@ -76,7 +80,7 @@ export async function listProducts({ bakeryId, search, unit, ...pagination }: z.
 /** Same product across bakeries, cheapest first. */
 export async function compareProducts({ name }: z.infer<typeof compareProductsSchema>) {
     const rows = await prisma.product.findMany({
-        where: { ...available, name: { contains: name, mode: 'insensitive' } },
+        where: { ...available, ...nameMatches(name) },
         select: productSelect,
         orderBy: [{ price: 'asc' }, { name: 'asc' }],
         take: 50,
@@ -91,14 +95,17 @@ export async function getProduct(id: string) {
 }
 
 export async function createProduct(bakeryId: string, input: z.infer<typeof createProductSchema>) {
-    const product = await prisma.product.create({ data: { ...input, bakeryId }, select: productSelect });
+    const product = await prisma.product.create({
+        data: { ...input, searchName: searchKey(input.name), bakeryId },
+        select: productSelect,
+    });
     return toProduct(product);
 }
 
 export async function updateProduct(bakeryId: string, productId: string, input: z.infer<typeof updateProductSchema>) {
     const { count } = await prisma.product.updateMany({
         where: { id: productId, bakeryId, active: true },
-        data: input,
+        data: { ...input, ...(input.name && { searchName: searchKey(input.name) }) },
     });
     if (count === 0) throw notFound('Product');
     return toProduct(await prisma.product.findUniqueOrThrow({ where: { id: productId }, select: productSelect }));

@@ -13,8 +13,25 @@ const envSchema = z.object({
     DATABASE_URL: z.string().min(1),
 
     JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
-    JWT_EXPIRES_IN: z.string().default('8h'),
+    /** Access tokens are short-lived; clients renew them with a refresh token */
+    JWT_EXPIRES_IN: z.string().default('15m'),
+    REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(30),
+    /** A login ends after this many days, however often it is refreshed */
+    SESSION_MAX_DAYS: z.coerce.number().int().min(1).max(365).default(90),
     API_KEY_PEPPER: z.string().min(32, 'must be at least 32 characters'),
+
+    /** Where this API is reachable. Used as the OAuth issuer and in the MCP resource metadata. */
+    PUBLIC_URL: z.url().default('http://localhost:3000'),
+    /** The web app that opens the links sent by e-mail (verify e-mail, invitations, password reset) */
+    APP_URL: z.url().default('http://localhost:5173'),
+    /** Unverified users can log in but cannot order, invite people or connect agents */
+    REQUIRE_VERIFIED_EMAIL: booleanString.default(true),
+
+    /** "log" prints e-mails to the worker log (development); "smtp" sends them through SMTP_URL */
+    MAIL_TRANSPORT: z.enum(['log', 'smtp']).default('log'),
+    SMTP_URL: z.url().optional(),
+    MAIL_FROM: z.string().default('Pão Nosso <no-reply@paonosso.example>'),
+    MAIL_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
 
     CORS_ORIGINS: z
         .string()
@@ -57,6 +74,13 @@ function loadEnv(): Env {
             `Invalid environment configuration: APP_TIMEZONE "${env.APP_TIMEZONE}" is not a valid IANA time zone.`,
         );
         process.exit(1);
+    }
+    if (env.MAIL_TRANSPORT === 'smtp' && !env.SMTP_URL) {
+        console.error('Invalid environment configuration: MAIL_TRANSPORT=smtp needs SMTP_URL.');
+        process.exit(1);
+    }
+    if (env.NODE_ENV === 'production' && env.MAIL_TRANSPORT === 'log') {
+        console.warn('MAIL_TRANSPORT=log in production: e-mails, including password reset links, go to the logs.');
     }
     if (env.NODE_ENV === 'production' && env.WEBHOOK_ALLOW_PRIVATE_URLS) {
         console.warn('WEBHOOK_ALLOW_PRIVATE_URLS is enabled in production. Webhooks can reach internal addresses.');

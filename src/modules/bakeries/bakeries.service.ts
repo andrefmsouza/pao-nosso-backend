@@ -6,16 +6,13 @@ import { cnpjSchema } from '../../lib/cnpj.js';
 import { conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { formatMoney, toMoney } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
+import { searchKey } from '../../lib/search.js';
 import { fromDateColumn, isoDateSchema, toDateColumn } from '../../lib/time.js';
-import { pageMeta, paginationSchema } from '../../lib/validation.js';
+import { emailSchema, pageMeta, paginationSchema } from '../../lib/validation.js';
 import { EVENT_NAMES } from '../webhooks/events.js';
 import { assertPublicUrl, UnsafeUrlError, webhookUrlSchema } from '../webhooks/safe-url.js';
 
 const nameSchema = z.string().trim().min(2).max(120);
-const emailSchema = z
-    .email()
-    .max(254)
-    .transform((value) => value.toLowerCase());
 
 export const registerBakerySchema = z.object({
     name: nameSchema,
@@ -31,7 +28,13 @@ export const updateBakerySchema = z
 
 export const listBakeriesSchema = paginationSchema.extend({ name: z.string().trim().min(1).max(100).optional() });
 
-export const bakeryOrdersSchema = paginationSchema.extend({ deliveryDate: isoDateSchema.optional() });
+export const bakeryOrdersSchema = paginationSchema.extend({
+    deliveryDate: isoDateSchema.optional(),
+    response: z.enum(['awaiting', 'accepted', 'rejected']).optional(),
+});
+
+/** What the public sees: active bakeries the platform approved. */
+const listed: Prisma.BakeryWhereInput = { active: true, status: 'approved' };
 
 const publicSelect = {
     id: true,
@@ -46,6 +49,8 @@ const profileSelect = {
     cnpj: true,
     email: true,
     webhookUrl: true,
+    status: true,
+    statusReason: true,
     createdAt: true,
 } satisfies Prisma.BakerySelect;
 
@@ -69,7 +74,11 @@ async function checkWebhookUrl(url: string | null | undefined): Promise<void> {
     }
 }
 
-/** Returns the API key and the webhook secret. They are shown only this once. */
+/**
+ * Returns the API key and the webhook secret. They are shown only this once.
+ * The bakery starts as "pending": it can set up its profile and catalog right away, but nobody
+ * sees it or orders from it until a platform admin approves it.
+ */
 export async function registerBakery(input: z.infer<typeof registerBakerySchema>) {
     await checkWebhookUrl(input.webhookUrl);
 
@@ -87,6 +96,7 @@ export async function registerBakery(input: z.infer<typeof registerBakerySchema>
             cnpj: input.cnpj,
             email: input.email,
             webhookUrl: input.webhookUrl ?? null,
+            searchName: searchKey(input.name),
             apiKeyHash: hashApiKey(apiKey),
             webhookSecret,
         },
@@ -97,8 +107,8 @@ export async function registerBakery(input: z.infer<typeof registerBakerySchema>
 
 export async function listBakeries({ name, ...pagination }: z.infer<typeof listBakeriesSchema>) {
     const where: Prisma.BakeryWhereInput = {
-        active: true,
-        ...(name && { name: { contains: name, mode: 'insensitive' } }),
+        ...listed,
+        ...(name && { searchName: { contains: searchKey(name) } }),
     };
     const [rows, total] = await prisma.$transaction([
         prisma.bakery.findMany({
@@ -114,7 +124,7 @@ export async function listBakeries({ name, ...pagination }: z.infer<typeof listB
 }
 
 export async function getBakery(id: string) {
-    const bakery = await prisma.bakery.findFirst({ where: { id, active: true }, select: publicSelect });
+    const bakery = await prisma.bakery.findFirst({ where: { id, ...listed }, select: publicSelect });
     if (!bakery) throw notFound('Bakery');
     return toPublicBakery(bakery);
 }
@@ -126,7 +136,10 @@ export async function getProfile(bakeryId: string) {
 
 export async function updateProfile(bakeryId: string, input: z.infer<typeof updateBakerySchema>) {
     await checkWebhookUrl(input.webhookUrl);
-    await prisma.bakery.update({ where: { id: bakeryId }, data: input });
+    await prisma.bakery.update({
+        where: { id: bakeryId },
+        data: { ...input, ...(input.name && { searchName: searchKey(input.name) }) },
+    });
     return getProfile(bakeryId);
 }
 
@@ -150,10 +163,10 @@ export async function rotateWebhookSecret(bakeryId: string) {
 /** Orders that include this bakery's products. Also a fallback for when webhooks fail. */
 export async function listBakeryOrders(
     bakeryId: string,
-    { deliveryDate, ...pagination }: z.infer<typeof bakeryOrdersSchema>,
+    { deliveryDate, response, ...pagination }: z.infer<typeof bakeryOrdersSchema>,
 ) {
     const where: Prisma.OrderWhereInput = {
-        items: { some: { bakeryId } },
+        fulfillments: { some: { bakeryId, ...(response && { status: response }) } },
         ...(deliveryDate && { deliveryDate: toDateColumn(deliveryDate) }),
     };
     const [orders, total] = await prisma.$transaction([
@@ -166,9 +179,14 @@ export async function listBakeryOrders(
                 id: true,
                 deliveryDate: true,
                 status: true,
+                cutoffAt: true,
                 createdAt: true,
                 cancelledAt: true,
                 company: { select: { id: true, name: true } },
+                fulfillments: {
+                    where: { bakeryId },
+                    select: { status: true, rejectionReason: true, respondedAt: true },
+                },
                 items: {
                     where: { bakeryId },
                     select: { productId: true, productName: true, unit: true, quantity: true, unitPrice: true },
@@ -194,6 +212,13 @@ export async function listBakeryOrders(
             deliveryDate: fromDateColumn(order.deliveryDate),
             cancelled: order.status === 'cancelled',
             company: order.company,
+            response: {
+                status: order.fulfillments[0]?.status ?? 'awaiting',
+                rejectionReason: order.fulfillments[0]?.rejectionReason ?? null,
+                respondedAt: order.fulfillments[0]?.respondedAt?.toISOString() ?? null,
+                /** Rejections are possible until the cutoff; accepting is possible any time before delivery */
+                rejectableUntil: order.cutoffAt.toISOString(),
+            },
             items,
             total: formatMoney(total),
             webhookStatus: order.deliveries[0]?.status ?? null,
@@ -280,4 +305,28 @@ export async function retryWebhookDelivery(bakeryId: string, deliveryId: string)
         select: deliverySelect,
     });
     return toDelivery(delivery);
+}
+
+export const ownProductsSchema = paginationSchema.extend({ includeInactive: z.stringbool().default(false) });
+
+/** The bakery's own catalog, including products that are not public yet (pending approval) or removed. */
+export async function listOwnProducts(
+    bakeryId: string,
+    { includeInactive, ...pagination }: z.infer<typeof ownProductsSchema>,
+) {
+    const where: Prisma.ProductWhereInput = { bakeryId, ...(!includeInactive && { active: true }) };
+    const [rows, total] = await prisma.$transaction([
+        prisma.product.findMany({
+            where,
+            select: { id: true, name: true, description: true, price: true, unit: true, photoUrl: true, active: true },
+            orderBy: [{ name: 'asc' }, { id: 'asc' }],
+            skip: (pagination.page - 1) * pagination.pageSize,
+            take: pagination.pageSize,
+        }),
+        prisma.product.count({ where }),
+    ]);
+    return {
+        data: rows.map((product) => ({ ...product, price: formatMoney(product.price) })),
+        meta: pageMeta(pagination, total),
+    };
 }

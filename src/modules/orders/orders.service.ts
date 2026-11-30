@@ -2,12 +2,14 @@ import { Prisma, type PlacedVia } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
-import { badRequest, notFound, unprocessable } from '../../lib/errors.js';
+import { badRequest, conflict, notFound, unprocessable } from '../../lib/errors.js';
 import { formatMoney, toMoney } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
 import { addDays, dateInZone, fromDateColumn, isoDateSchema, toDateColumn, zonedTimeToUtc } from '../../lib/time.js';
 import { pageMeta, paginationSchema } from '../../lib/validation.js';
-import type { CompanyActor } from '../../middleware/auth.js';
+import { agentSpendingCap, assertVerifiedEmail, type CompanyActor } from '../../middleware/auth.js';
+import { emails, queueEmail } from '../emails/emails.service.js';
+import { available } from '../products/products.service.js';
 import { EVENT_NAMES, orderCancelledPayload, orderPlacedPayload, type OrderLine } from '../webhooks/events.js';
 
 export const MAX_DAYS_AHEAD = 30;
@@ -62,6 +64,15 @@ const orderSelect = {
             bakery: { select: { id: true, name: true } },
         },
     },
+    fulfillments: {
+        select: {
+            status: true,
+            subtotal: true,
+            rejectionReason: true,
+            respondedAt: true,
+            bakery: { select: { id: true, name: true } },
+        },
+    },
     deliveries: {
         select: {
             event: true,
@@ -95,6 +106,14 @@ function toOrder(order: OrderRow) {
             subtotal: formatMoney(item.unitPrice.mul(item.quantity)),
             bakery: item.bakery,
         })),
+        // Each bakery's answer to its part. A rejected part will not be delivered: order it elsewhere.
+        bakeries: order.fulfillments.map((fulfillment) => ({
+            bakery: fulfillment.bakery,
+            status: fulfillment.status,
+            subtotal: formatMoney(fulfillment.subtotal),
+            rejectionReason: fulfillment.rejectionReason,
+            respondedAt: fulfillment.respondedAt?.toISOString() ?? null,
+        })),
         // Delivery status per bakery. Error details stay internal: they can describe the bakery's systems.
         webhooks: order.deliveries.map((delivery) => ({
             bakery: delivery.bakery,
@@ -114,6 +133,8 @@ export type OrderDetails = ReturnType<typeof toOrder>;
 
 const cutoffTime = () => `${String(env.ORDER_CUTOFF_HOUR).padStart(2, '0')}:00`;
 
+const formatCap = (cap: Prisma.Decimal | null) => (cap ? formatMoney(cap) : null);
+
 /** What an agent needs to know before ordering. */
 export function orderingRules(actor: CompanyActor, now = new Date()) {
     const today = dateInZone(env.APP_TIMEZONE, now);
@@ -125,7 +146,7 @@ export function orderingRules(actor: CompanyActor, now = new Date()) {
         cutoffRule: `Orders and cancellations for a delivery date close at ${cutoffTime()} on that date (${env.APP_TIMEZONE}).`,
         earliestDeliveryDate: todayOpen ? today : addDays(today, 1),
         latestDeliveryDate: addDays(today, MAX_DAYS_AHEAD),
-        maxOrderTotal: actor.kind === 'api-key' && actor.maxOrderTotal ? formatMoney(actor.maxOrderTotal) : null,
+        maxOrderTotal: formatCap(agentSpendingCap(actor)),
     };
 }
 
@@ -154,6 +175,7 @@ export async function placeOrder(
     input: PlaceOrderInput,
     { idempotencyKey, via }: { idempotencyKey?: string; via: PlacedVia },
 ): Promise<{ order: OrderDetails; replayed: boolean }> {
+    assertVerifiedEmail(actor);
     const now = new Date();
     const today = dateInZone(env.APP_TIMEZONE, now);
     if (input.deliveryDate > addDays(today, MAX_DAYS_AHEAD)) {
@@ -179,7 +201,7 @@ export async function placeOrder(
     }
 
     const products = await prisma.product.findMany({
-        where: { id: { in: [...quantities.keys()] }, active: true, bakery: { active: true } },
+        where: { id: { in: [...quantities.keys()] }, ...available },
         select: { id: true, name: true, unit: true, price: true, bakeryId: true },
     });
     const missing = [...quantities.keys()].filter((id) => !products.some((product) => product.id === id));
@@ -206,10 +228,11 @@ export async function placeOrder(
         linesByBakery.set(product.bakeryId, [...(linesByBakery.get(product.bakeryId) ?? []), line]);
     }
 
-    if (actor.kind === 'api-key' && actor.maxOrderTotal && total.gt(actor.maxOrderTotal)) {
+    const cap = agentSpendingCap(actor);
+    if (cap && total.gt(cap)) {
         throw unprocessable(
             'spending_limit_exceeded',
-            `This API key can place orders of up to ${formatMoney(actor.maxOrderTotal)}. This order totals ${formatMoney(total)}.`,
+            `This agent can place orders of up to ${formatMoney(cap)}. This order totals ${formatMoney(total)}.`,
         );
     }
 
@@ -228,8 +251,9 @@ export async function placeOrder(
                 deliveryDate: toDateColumn(input.deliveryDate),
                 cutoffAt,
                 placedVia: via,
-                placedByUserId: actor.kind === 'user' ? actor.userId : null,
+                placedByUserId: actor.kind === 'api-key' ? null : actor.userId,
                 apiKeyId: actor.kind === 'api-key' ? actor.apiKeyId : null,
+                oauthGrantId: actor.kind === 'oauth' ? actor.grantId : null,
                 idempotencyKey: idempotencyKey ?? null,
                 requestHash: hash,
                 total,
@@ -244,6 +268,12 @@ export async function placeOrder(
                             unitPrice: line.unitPrice,
                         })),
                     ),
+                },
+                fulfillments: {
+                    create: [...linesByBakery].map(([bakeryId, lines]) => ({
+                        bakeryId,
+                        subtotal: lines.reduce((sum, line) => sum.add(line.subtotal), toMoney(0)),
+                    })),
                 },
                 deliveries: {
                     create: [...linesByBakery].map(([bakeryId, lines]) => {
@@ -383,4 +413,69 @@ export async function cancelOrder(actor: CompanyActor, id: string): Promise<Orde
         }
     });
     return getOrder(actor, id);
+}
+
+export const rejectOrderSchema = z.object({ reason: z.string().trim().min(3).max(500) });
+
+/**
+ * A bakery accepts or rejects its part of an order. Rejecting is only possible until the cutoff,
+ * while the company can still order the items elsewhere; accepting is possible any time before
+ * delivery. The answer is final. A rejection e-mails whoever placed the order (or the company).
+ */
+export async function respondToOrder(
+    bakeryId: string,
+    orderId: string,
+    answer: { status: 'accepted' } | { status: 'rejected'; reason: string },
+) {
+    const now = new Date();
+    await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId}::uuid FOR UPDATE`;
+        const fulfillment = await tx.orderFulfillment.findUnique({
+            where: { orderId_bakeryId: { orderId, bakeryId } },
+            select: {
+                status: true,
+                bakery: { select: { name: true } },
+                order: {
+                    select: {
+                        status: true,
+                        cutoffAt: true,
+                        deliveryDate: true,
+                        company: { select: { email: true } },
+                        placedByUser: { select: { email: true } },
+                    },
+                },
+            },
+        });
+        if (!fulfillment) throw notFound('Order');
+        const { order } = fulfillment;
+
+        if (fulfillment.status === answer.status) return; // Same answer twice: nothing to do
+        if (fulfillment.status !== 'awaiting') {
+            throw conflict('already_answered', `You already ${fulfillment.status} this order.`);
+        }
+        if (order.status === 'cancelled') throw conflict('order_cancelled', 'The company cancelled this order.');
+        if (answer.status === 'rejected' && now >= order.cutoffAt) {
+            throw unprocessable('cutoff_passed', 'Orders can only be rejected until the cutoff.');
+        }
+
+        await tx.orderFulfillment.update({
+            where: { orderId_bakeryId: { orderId, bakeryId } },
+            data: {
+                status: answer.status,
+                respondedAt: now,
+                rejectionReason: answer.status === 'rejected' ? answer.reason : null,
+            },
+        });
+        if (answer.status === 'rejected') {
+            await queueEmail(
+                tx,
+                emails.orderRejected(order.placedByUser?.email ?? order.company.email, {
+                    bakeryName: fulfillment.bakery.name,
+                    orderId,
+                    deliveryDate: fromDateColumn(order.deliveryDate),
+                    reason: answer.reason,
+                }),
+            );
+        }
+    });
 }

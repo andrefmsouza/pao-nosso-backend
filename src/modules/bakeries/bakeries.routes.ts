@@ -9,6 +9,7 @@ import {
     updateProduct,
     updateProductSchema,
 } from '../products/products.service.js';
+import { rejectOrderSchema, respondToOrder } from '../orders/orders.service.js';
 import {
     bakeryOrdersSchema,
     deactivateBakery,
@@ -17,6 +18,8 @@ import {
     listBakeries,
     listBakeriesSchema,
     listBakeryOrders,
+    listOwnProducts,
+    ownProductsSchema,
     listWebhookDeliveries,
     registerBakery,
     registerBakerySchema,
@@ -66,6 +69,24 @@ me.post('/webhook-secret', async (_req, res) => {
 
 me.get('/orders', async (req, res) => {
     res.json(await listBakeryOrders(bakeryActor(res).bakeryId, bakeryOrdersSchema.parse(req.query)));
+});
+
+me.post('/orders/:orderId/accept', async (req, res) => {
+    await respondToOrder(bakeryActor(res).bakeryId, parseId(req.params.orderId, 'Order'), { status: 'accepted' });
+    res.status(204).end();
+});
+
+me.post('/orders/:orderId/reject', async (req, res) => {
+    const { reason } = rejectOrderSchema.parse(req.body);
+    await respondToOrder(bakeryActor(res).bakeryId, parseId(req.params.orderId, 'Order'), {
+        status: 'rejected',
+        reason,
+    });
+    res.status(204).end();
+});
+
+me.get('/products', async (req, res) => {
+    res.json(await listOwnProducts(bakeryActor(res).bakeryId, ownProductsSchema.parse(req.query)));
 });
 
 me.get('/webhook-deliveries', async (req, res) => {

@@ -4,8 +4,9 @@ import { apiKeyPrefix, generateApiKey, hashApiKey } from '../../lib/api-keys.js'
 import { conflict, notFound } from '../../lib/errors.js';
 import { formatMoney, moneySchema } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
-import type { CompanyUserActor } from '../../middleware/auth.js';
-import { confirmPassword } from '../companies/companies.service.js';
+import { assertVerifiedEmail, type CompanyUserActor } from '../../middleware/auth.js';
+import { confirmPassword } from '../auth/auth.service.js';
+import { emails, queueEmail } from '../emails/emails.service.js';
 
 export const MAX_ACTIVE_KEYS = 10;
 
@@ -45,6 +46,7 @@ const toApiKey = (key: KeyRow) => ({
 
 /** The raw key is returned only here. The database keeps its hash. */
 export async function createApiKey(actor: CompanyUserActor, input: z.infer<typeof createApiKeySchema>) {
+    assertVerifiedEmail(actor);
     await confirmPassword(actor, input.password);
 
     const now = new Date();
@@ -59,7 +61,7 @@ export async function createApiKey(actor: CompanyUserActor, input: z.infer<typeo
                 `A company can have up to ${MAX_ACTIVE_KEYS} active keys. Revoke one first.`,
             );
         }
-        return tx.companyApiKey.create({
+        const key = await tx.companyApiKey.create({
             data: {
                 companyId: actor.companyId,
                 label: input.label,
@@ -70,6 +72,16 @@ export async function createApiKey(actor: CompanyUserActor, input: z.infer<typeo
             },
             select: keySelect,
         });
+        // The owner hears about every new key, so a stolen session cannot quietly mint one
+        const user = await tx.companyUser.findUniqueOrThrow({
+            where: { id: actor.userId },
+            select: { name: true, email: true },
+        });
+        await queueEmail(
+            tx,
+            emails.apiKeyCreated(user.email, user.name, key.label, key.keyPrefix, key.expiresAt ?? now),
+        );
+        return key;
     });
     return { ...toApiKey(key), key: rawKey };
 }
