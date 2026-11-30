@@ -17,12 +17,15 @@ import {
     listBakeries,
     listBakeriesSchema,
     listBakeryOrders,
+    listWebhookDeliveries,
     registerBakery,
     registerBakerySchema,
+    retryWebhookDelivery,
     rotateApiKey,
     rotateWebhookSecret,
     updateBakerySchema,
     updateProfile,
+    webhookDeliveriesSchema,
 } from './bakeries.service.js';
 
 export const bakeriesRouter = Router();
@@ -63,6 +66,15 @@ me.post('/webhook-secret', async (_req, res) => {
 
 me.get('/orders', async (req, res) => {
     res.json(await listBakeryOrders(bakeryActor(res).bakeryId, bakeryOrdersSchema.parse(req.query)));
+});
+
+me.get('/webhook-deliveries', async (req, res) => {
+    res.json(await listWebhookDeliveries(bakeryActor(res).bakeryId, webhookDeliveriesSchema.parse(req.query)));
+});
+
+me.post('/webhook-deliveries/:deliveryId/retry', async (req, res) => {
+    const deliveryId = parseId(req.params.deliveryId, 'Webhook delivery');
+    res.json({ data: await retryWebhookDelivery(bakeryActor(res).bakeryId, deliveryId) });
 });
 
 me.post('/products', async (req, res) => {

@@ -1,5 +1,7 @@
 # Pão Nosso
 
+[![CI](https://github.com/andrefmsouza/pao-nosso-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/andrefmsouza/pao-nosso-backend/actions/workflows/ci.yml)
+
 B2B breakfast ordering API. Companies order breakfast for their teams from local bakeries, through a REST API or by letting an AI agent do it over MCP. Bakeries publish their catalog through the API and receive each order as a signed webhook.
 
 Built with Node.js, TypeScript, Express 5, PostgreSQL and Prisma.
@@ -13,8 +15,11 @@ Built with Node.js, TypeScript, Express 5, PostgreSQL and Prisma.
 - **SSRF protection.** Bakeries choose their webhook URLs, so the server only calls public https addresses. DNS is checked when the URL is saved and again when connecting, which also stops DNS rebinding.
 - **Idempotent ordering.** Retrying `POST /v1/orders` with the same `Idempotency-Key` returns the original order instead of creating a second one.
 - **Money and time zones.** Prices use decimal arithmetic and travel as strings (`"12.50"`). The daily cutoff is computed in `America/Sao_Paulo`, whatever the server time zone.
-- **Security basics covered.** scrypt password hashing with a per-user salt, API keys stored as HMAC hashes and shown only once, JWT pinned to HS256, rate limiting on login and sign-up, Helmet headers, validation with Zod, errors in RFC 9457 format, CNPJ check digits (including the alphanumeric format adopted in 2026).
-- **Tested against a real database.** Unit tests plus integration tests on PostgreSQL that cover authorization rules, retries, idempotency and the MCP tools.
+- **Sessions you can end.** Every JWT carries a version checked against the database, so logout, a password change or deactivating a user cuts access at once, and role changes apply on the next request.
+- **API keys with a lifecycle.** Keys are stored as HMAC hashes and shown only once, expire (365 days by default), need the user's password to be created (a stolen JWT is not enough to mint one) and can never manage the account, the team or other keys.
+- **Rate limits that hold across instances.** Per IP for anonymous traffic, per key for integrations (whatever the IP), and per IP for invalid keys, with counters in PostgreSQL. Login, sign-up and password checks have a stricter limit.
+- **Security basics covered.** scrypt password hashing with a per-user salt, JWT pinned to HS256, Helmet headers, `Cache-Control: no-store` on API responses, validation with Zod, errors in RFC 9457 format with a request id, CNPJ check digits (including the alphanumeric format adopted in 2026).
+- **Tested against a real database.** Unit tests plus integration tests on PostgreSQL that cover authorization rules, sessions, retries, idempotency, rate limits and the MCP tools. GitHub Actions runs them, with lint, type checks, the build and `npm audit`, on every push.
 
 ## How it works
 
@@ -132,8 +137,11 @@ All routes are under `/v1`. Successful responses wrap the result in `data` (list
 | ----------------------- | ----------------------------------------------------- | ------------------- | -------------------------------------------------------------- |
 | `POST`                  | `/companies`                                          | Public              | Sign up a company and its admin user                           |
 | `POST`                  | `/auth/login`                                         | Public              | Log in, returns a JWT                                          |
+| `POST`                  | `/auth/logout`                                        | Company user        | Sign out everywhere (revokes every token of the user)          |
 | `GET`                   | `/me`                                                 | Company user        | Current user and company                                       |
-| `POST` `GET` `DELETE`   | `/api-keys`, `/api-keys/:id`                          | Company admin       | Create, list and revoke agent API keys                         |
+| `POST`                  | `/me/password`                                        | Company user        | Change password (needs the current one), returns a new token   |
+| `GET` `POST` `PATCH`    | `/users`, `/users/:id`                                | Company admin       | Team: add members, change roles, deactivate                    |
+| `POST` `GET` `DELETE`   | `/api-keys`, `/api-keys/:id`                          | Company admin       | Create (needs the password), list and revoke agent API keys    |
 | `POST`                  | `/orders`                                             | Company user or key | Place an order (`Idempotency-Key` optional)                    |
 | `GET`                   | `/orders`, `/orders/:id`                              | Company user or key | Order history and details                                      |
 | `GET`                   | `/orders/today`, `/orders/rules`                      | Company user or key | Today's orders, ordering rules                                 |
@@ -146,8 +154,10 @@ All routes are under `/v1`. Successful responses wrap the result in `data` (list
 | `POST`                  | `/bakeries/me/api-key`, `/bakeries/me/webhook-secret` | Bakery              | Rotate credentials                                             |
 | `POST` `PATCH` `DELETE` | `/bakeries/me/products[/:id]`                         | Bakery              | Manage the catalog                                             |
 | `GET`                   | `/bakeries/me/orders`                                 | Bakery              | Orders with this bakery's items (fallback to webhooks)         |
+| `GET`                   | `/bakeries/me/webhook-deliveries`                     | Bakery              | Delivery history, with the error of each failed attempt        |
+| `POST`                  | `/bakeries/me/webhook-deliveries/:id/retry`           | Bakery              | Send a failed delivery again, after fixing the endpoint        |
 
-Company routes accept a JWT (`Authorization: Bearer <token>`) or a company API key (`X-API-Key: cpk_…`). Bakery routes take `X-API-Key: bak_…`.
+Company routes accept a JWT (`Authorization: Bearer <token>`) or a company API key (`X-API-Key: cpk_…`). Account, team and key management only accept a JWT. Bakery routes take `X-API-Key: bak_…`. Every response carries `X-Request-Id`, and rate-limited requests get `429` with the standard `RateLimit` headers. `GET /health` (process up) and `GET /ready` (database reachable) are meant for load balancers and orchestrators.
 
 ```bash
 TOKEN=$(curl -s localhost:3000/v1/auth/login -H 'content-type: application/json' \
@@ -192,6 +202,7 @@ To verify a webhook, compute `HMAC-SHA256(webhookSecret, "<t>.<raw body>")`, com
 - Delivery is at least once. Use `id` to ignore duplicates.
 - Any `2xx` counts as delivered. Anything else, or no answer within 10 seconds, is retried after about 30s, 1m, 2m, 4m and 8m (`WEBHOOK_MAX_ATTEMPTS`, default 6). After the last attempt the delivery is marked as failed and an alert goes to `ALERT_WEBHOOK_URL`.
 - Redirects are not followed.
+- `GET /v1/bakeries/me/webhook-deliveries` shows each delivery with its last error, and `POST …/:id/retry` sends a failed one again with a fresh set of attempts.
 - `GET /v1/bakeries/me/orders` lists the same orders, for bakeries that prefer polling or need to reconcile after an outage.
 
 ## Design decisions
@@ -202,11 +213,21 @@ To verify a webhook, compute `HMAC-SHA256(webhookSecret, "<t>.<raw body>")`, com
 
 **Authorization comes from credentials, never from the URL.** Company routes read the company from the token or key (`/api-keys`, not `/companies/:id/api-keys`), and bakery routes use `/bakeries/me`. There is no id to tamper with.
 
+**Revocable JWTs without a session store.** A plain JWT cannot be taken back before it expires. Each user has a `tokenVersion` that goes into the token and is checked on every request (the same query already loads the user to check it is active), so logout and password changes are immediate without Redis or a token blocklist.
+
 **Money as strings.** `0.1 + 0.2` is not `0.3` in JavaScript. Prices are `Decimal` in the database and in the code, and leave the API as strings with two decimals.
 
 ## Configuration
 
 Every variable is documented in [.env.example](.env.example) and validated at startup, so the process refuses to start with a weak or missing secret. The ones that matter in production: `JWT_SECRET` and `API_KEY_PEPPER` (32+ random characters), `WEBHOOK_ALLOW_PRIVATE_URLS=false`, `TRUST_PROXY` when running behind a load balancer, and `ALERT_WEBHOOK_URL`.
+
+## Running in containers
+
+```bash
+docker compose --profile app up --build
+```
+
+Builds the image (multi-stage, runs as a non-root user), applies the migrations in a one-off `migrate` container, then starts the API and the worker. Secrets come from `.env`.
 
 ## Tests
 
@@ -228,7 +249,7 @@ src/
   lib/                    Shared helpers: money, time zones, CNPJ, passwords, API keys, errors
   middleware/             Authentication, rate limiting, error handling
   modules/
-    bakeries/ products/ companies/ api-keys/ orders/   Routes and services per domain
+    bakeries/ products/ companies/ users/ api-keys/ orders/   Routes and services per domain
     webhooks/             Outbox dispatcher, signatures, SSRF guard, retry policy
   mcp/                    MCP server and its HTTP endpoint
 prisma/                   Schema, migrations, seed and demo data
@@ -239,7 +260,8 @@ test/                     Unit and integration tests
 ## Roadmap
 
 - OpenAPI spec generated from the Zod schemas
-- Dockerfile and a CI pipeline
+- Short-lived access tokens with refresh tokens, and e-mail verification and invitations for team members
+- Approval of new bakeries by the platform before they can sell
 - OAuth for MCP clients, so each person approves the agent instead of sharing a key
 - Accent-insensitive search (`pao de queijo` finding `pão de queijo`)
 - Bakeries accepting or rejecting an order through the API

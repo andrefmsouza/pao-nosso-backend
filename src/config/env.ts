@@ -27,6 +27,8 @@ const envSchema = z.object({
         ),
     TRUST_PROXY: z.coerce.number().int().min(0).default(0),
     RATE_LIMIT_ENABLED: booleanString.default(true),
+    RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(300),
+    API_KEY_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(600),
 
     APP_TIMEZONE: z.string().default('America/Sao_Paulo'),
     ORDER_CUTOFF_HOUR: z.coerce.number().int().min(0).max(23).default(9),

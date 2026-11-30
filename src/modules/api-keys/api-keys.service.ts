@@ -1,14 +1,26 @@
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { apiKeyPrefix, generateApiKey, hashApiKey } from '../../lib/api-keys.js';
-import { notFound } from '../../lib/errors.js';
+import { conflict, notFound } from '../../lib/errors.js';
 import { formatMoney, moneySchema } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
+import type { CompanyUserActor } from '../../middleware/auth.js';
+import { confirmPassword } from '../companies/companies.service.js';
+
+export const MAX_ACTIVE_KEYS = 10;
 
 export const createApiKeySchema = z.object({
     label: z.string().trim().min(1).max(100),
     /** Spending cap for each order placed with this key, e.g. by an AI agent */
     maxOrderTotal: moneySchema.nullable().optional(),
+    expiresInDays: z.number().int().min(1).max(730).default(365),
+    /** A leaked JWT alone must not be enough to mint a long-lived credential */
+    password: z.string().min(1).max(128),
+});
+
+const activeKey = (now: Date): Prisma.CompanyApiKeyWhereInput => ({
+    revokedAt: null,
+    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
 });
 
 const keySelect = {
@@ -17,6 +29,7 @@ const keySelect = {
     keyPrefix: true,
     maxOrderTotal: true,
     createdAt: true,
+    expiresAt: true,
     lastUsedAt: true,
 } satisfies Prisma.CompanyApiKeySelect;
 
@@ -26,28 +39,45 @@ const toApiKey = (key: KeyRow) => ({
     ...key,
     maxOrderTotal: key.maxOrderTotal ? formatMoney(key.maxOrderTotal) : null,
     createdAt: key.createdAt.toISOString(),
+    expiresAt: key.expiresAt?.toISOString() ?? null,
     lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
 });
 
 /** The raw key is returned only here. The database keeps its hash. */
-export async function createApiKey(companyId: string, input: z.infer<typeof createApiKeySchema>) {
+export async function createApiKey(actor: CompanyUserActor, input: z.infer<typeof createApiKeySchema>) {
+    await confirmPassword(actor, input.password);
+
+    const now = new Date();
     const rawKey = generateApiKey('cpk');
-    const key = await prisma.companyApiKey.create({
-        data: {
-            companyId,
-            label: input.label,
-            keyPrefix: apiKeyPrefix(rawKey),
-            keyHash: hashApiKey(rawKey),
-            maxOrderTotal: input.maxOrderTotal ?? null,
-        },
-        select: keySelect,
+    const key = await prisma.$transaction(async (tx) => {
+        // Lock the company row so two requests cannot both pass the limit check
+        await tx.$queryRaw`SELECT id FROM companies WHERE id = ${actor.companyId}::uuid FOR UPDATE`;
+        const active = await tx.companyApiKey.count({ where: { companyId: actor.companyId, ...activeKey(now) } });
+        if (active >= MAX_ACTIVE_KEYS) {
+            throw conflict(
+                'too_many_api_keys',
+                `A company can have up to ${MAX_ACTIVE_KEYS} active keys. Revoke one first.`,
+            );
+        }
+        return tx.companyApiKey.create({
+            data: {
+                companyId: actor.companyId,
+                label: input.label,
+                keyPrefix: apiKeyPrefix(rawKey),
+                keyHash: hashApiKey(rawKey),
+                maxOrderTotal: input.maxOrderTotal ?? null,
+                expiresAt: new Date(now.getTime() + input.expiresInDays * 86_400_000),
+            },
+            select: keySelect,
+        });
     });
     return { ...toApiKey(key), key: rawKey };
 }
 
+/** Active keys only: revoked and expired keys are not listed. */
 export async function listApiKeys(companyId: string) {
     const keys = await prisma.companyApiKey.findMany({
-        where: { companyId, revokedAt: null },
+        where: { companyId, ...activeKey(new Date()) },
         select: keySelect,
         orderBy: { createdAt: 'desc' },
     });

@@ -40,10 +40,23 @@ declare global {
 }
 
 const JWT_ISSUER = 'pao-nosso';
-const tokenClaims = z.object({ sub: z.uuid(), companyId: z.uuid(), role: z.enum(['admin', 'member']) });
+const tokenClaims = z.object({
+    sub: z.uuid(),
+    companyId: z.uuid(),
+    role: z.enum(['admin', 'member']),
+    ver: z.number().int().min(0),
+});
 
-export function signUserToken(user: { id: string; companyId: string; role: 'admin' | 'member' }): string {
-    return jwt.sign({ companyId: user.companyId, role: user.role }, env.JWT_SECRET, {
+/** "Last used" is informative only: write it at most once a minute per key. */
+const LAST_USED_EVERY_MS = 60_000;
+
+export function signUserToken(user: {
+    id: string;
+    companyId: string;
+    role: 'admin' | 'member';
+    tokenVersion: number;
+}): string {
+    return jwt.sign({ companyId: user.companyId, role: user.role, ver: user.tokenVersion }, env.JWT_SECRET, {
         algorithm: 'HS256',
         issuer: JWT_ISSUER,
         subject: user.id,
@@ -70,9 +83,16 @@ async function authenticateUser(token: string): Promise<CompanyUserActor> {
         throw unauthorized('Invalid or expired token.');
     }
 
-    // Deactivated users and companies lose access right away, not when the token expires
+    // The token alone is not enough: deactivated users and companies, logouts and password changes
+    // take effect right away, not when the token expires. The role also comes from the database.
     const user = await prisma.companyUser.findFirst({
-        where: { id: claims.sub, companyId: claims.companyId, active: true, company: { active: true } },
+        where: {
+            id: claims.sub,
+            companyId: claims.companyId,
+            tokenVersion: claims.ver,
+            active: true,
+            company: { active: true },
+        },
         select: { id: true, companyId: true, role: true },
     });
     if (!user) throw unauthorized('Invalid or expired token.');
@@ -80,24 +100,37 @@ async function authenticateUser(token: string): Promise<CompanyUserActor> {
 }
 
 export async function authenticateCompanyApiKey(rawKey: string): Promise<CompanyApiKeyActor> {
+    const now = new Date();
     const key = await prisma.companyApiKey.findFirst({
-        where: { keyHash: hashApiKey(rawKey), revokedAt: null, company: { active: true } },
-        select: { id: true, companyId: true, maxOrderTotal: true },
+        where: {
+            keyHash: hashApiKey(rawKey),
+            revokedAt: null,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+            company: { active: true },
+        },
+        select: { id: true, companyId: true, maxOrderTotal: true, lastUsedAt: true },
     });
-    if (!key) throw unauthorized('Invalid or revoked API key.');
+    if (!key) throw unauthorized('Invalid, expired or revoked API key.');
 
-    prisma.companyApiKey
-        .update({ where: { id: key.id }, data: { lastUsedAt: new Date() } })
-        .catch((error: unknown) => logger.warn({ err: error }, 'Could not update API key usage'));
+    if (!key.lastUsedAt || now.getTime() - key.lastUsedAt.getTime() > LAST_USED_EVERY_MS) {
+        prisma.companyApiKey
+            .update({ where: { id: key.id }, data: { lastUsedAt: now } })
+            .catch((error: unknown) => logger.warn({ err: error }, 'Could not update API key usage'));
+    }
 
     return { kind: 'api-key', companyId: key.companyId, apiKeyId: key.id, maxOrderTotal: key.maxOrderTotal };
 }
 
-/** Company users (JWT). With role "admin", members get 403. */
+/**
+ * Company users (JWT). With role "admin", members get 403.
+ * API keys never reach these routes: account, team and key management need a person.
+ */
 export function requireUser(options: { role?: 'admin' } = {}): RequestHandler {
     return async (req, res, next) => {
         const token = bearerToken(req);
-        if (!token || token.startsWith('cpk_') || token.startsWith('bak_')) throw unauthorized();
+        if (!token || token.startsWith('cpk_') || token.startsWith('bak_') || req.get('x-api-key')) {
+            throw unauthorized('Log in as a company user. API keys cannot use this route.');
+        }
         const actor = await authenticateUser(token);
         if (options.role && actor.role !== options.role) throw forbidden('Only company admins can do this.');
         res.locals.company = actor;
@@ -137,6 +170,12 @@ export const requireBakery: RequestHandler = async (req, res, next) => {
     res.locals.bakery = { bakeryId: bakery.id };
     next();
 };
+
+export function userActor(res: Response): CompanyUserActor {
+    const actor = res.locals.company;
+    if (actor?.kind !== 'user') throw unauthorized();
+    return actor;
+}
 
 export function companyActor(res: Response): CompanyActor {
     if (!res.locals.company) throw unauthorized();

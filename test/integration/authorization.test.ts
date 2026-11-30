@@ -37,13 +37,13 @@ describe('authorization', () => {
                 companyId: company.companyId,
                 name: 'Member',
                 email: 'member@acme.example',
-                passwordHash: await hashPassword('member-password'),
+                passwordHash: await hashPassword('member-password-123'),
                 role: 'member',
             },
         });
         const login = await api()
             .post('/v1/auth/login')
-            .send({ email: 'member@acme.example', password: 'member-password' });
+            .send({ email: 'member@acme.example', password: 'member-password-123' });
 
         const response = await api()
             .get('/v1/api-keys')

@@ -18,5 +18,37 @@ services:
       timeout: 5s
       retries: 5
 
+  # The API and the worker in containers: `docker compose --profile app up --build`.
+  # Reads secrets from .env; only the database address changes inside the network.
+  migrate:
+    profiles: [app]
+    build: { context: ., target: migrate }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://pao_nosso:pao_nosso@postgres:5432/pao_nosso
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    profiles: [app]
+    build: { context: ., target: runtime }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://pao_nosso:pao_nosso@postgres:5432/pao_nosso
+    ports:
+      - '3000:3000'
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    profiles: [app]
+    build: { context: ., target: runtime }
+    command: ['node', 'dist/worker.js']
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://pao_nosso:pao_nosso@postgres:5432/pao_nosso
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
 volumes:
   pao_nosso_data:

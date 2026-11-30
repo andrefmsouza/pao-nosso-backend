@@ -17,6 +17,8 @@
 - Dates: delivery dates are `YYYY-MM-DD` in `APP_TIMEZONE`. Use `src/lib/time.ts`, never `new Date().setHours()`.
 - Anything that notifies a bakery goes through the `webhook_deliveries` outbox, written in the same transaction as the change.
 - Company data is always scoped by the authenticated actor's `companyId`, never by an id from the URL or body.
+- Routes that manage the account, the team or API keys use `requireUser()` and `userActor()`: API keys must never reach them.
+- Anything that should end a user's sessions (logout, password change, deactivation) increments `tokenVersion`.
 
 ## Do not
 

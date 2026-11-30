@@ -1,6 +1,6 @@
 {
     "name": "pao-nosso-backend",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "description": "B2B breakfast ordering API with signed webhooks for bakeries and a remote MCP server for AI agents.",
     "author": "André Souza (https://andresouza.dev.br)",
     "license": "MIT",
@@ -62,5 +62,9 @@
         "typescript": "~5.9.3",
         "typescript-eslint": "^8.72.1",
         "vitest": "^3.2.7"
+    },
+    "overrides": {
+        "effect": "^3.22.1",
+        "deepmerge-ts": "^8.0.0"
     }
 }

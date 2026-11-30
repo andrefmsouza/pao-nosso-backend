@@ -24,7 +24,7 @@ function seededRandom(seed: number) {
 async function main() {
     if (env.NODE_ENV === 'production') throw new Error('Refusing to seed a production database.');
 
-    await prisma.$executeRaw`TRUNCATE webhook_deliveries, order_items, orders, company_api_keys, company_users, companies, products, bakeries CASCADE`;
+    await prisma.$executeRaw`TRUNCATE rate_limit_counters, webhook_deliveries, order_items, orders, company_api_keys, company_users, companies, products, bakeries CASCADE`;
 
     const bakeries = [];
     for (const demo of DEMO_BAKERIES) {

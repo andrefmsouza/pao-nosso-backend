@@ -8,6 +8,7 @@ import { formatMoney, toMoney } from '../../lib/money.js';
 import { prisma } from '../../lib/prisma.js';
 import { fromDateColumn, isoDateSchema, toDateColumn } from '../../lib/time.js';
 import { pageMeta, paginationSchema } from '../../lib/validation.js';
+import { EVENT_NAMES } from '../webhooks/events.js';
 import { assertPublicUrl, UnsafeUrlError, webhookUrlSchema } from '../webhooks/safe-url.js';
 
 const nameSchema = z.string().trim().min(2).max(120);
@@ -201,4 +202,82 @@ export async function listBakeryOrders(
         };
     });
     return { data, meta: pageMeta(pagination, total) };
+}
+
+export const webhookDeliveriesSchema = paginationSchema.extend({
+    status: z.enum(['pending', 'processing', 'delivered', 'failed', 'cancelled']).optional(),
+});
+
+const deliverySelect = {
+    id: true,
+    orderId: true,
+    event: true,
+    status: true,
+    attempts: true,
+    nextAttemptAt: true,
+    lastAttemptAt: true,
+    deliveredAt: true,
+    lastResponseStatus: true,
+    lastError: true,
+    createdAt: true,
+} satisfies Prisma.WebhookDeliverySelect;
+
+type DeliveryRow = Prisma.WebhookDeliveryGetPayload<{ select: typeof deliverySelect }>;
+
+/** The bakery sees the error details of its own deliveries, so it can fix its endpoint. */
+const toDelivery = (delivery: DeliveryRow) => ({
+    id: delivery.id,
+    orderId: delivery.orderId,
+    event: EVENT_NAMES[delivery.event],
+    status: delivery.status,
+    attempts: delivery.attempts,
+    nextAttemptAt: delivery.status === 'pending' ? delivery.nextAttemptAt.toISOString() : null,
+    lastAttemptAt: delivery.lastAttemptAt?.toISOString() ?? null,
+    deliveredAt: delivery.deliveredAt?.toISOString() ?? null,
+    lastResponseStatus: delivery.lastResponseStatus,
+    lastError: delivery.lastError,
+    createdAt: delivery.createdAt.toISOString(),
+});
+
+export async function listWebhookDeliveries(
+    bakeryId: string,
+    { status, ...pagination }: z.infer<typeof webhookDeliveriesSchema>,
+) {
+    const where: Prisma.WebhookDeliveryWhereInput = { bakeryId, ...(status && { status }) };
+    const [rows, total] = await prisma.$transaction([
+        prisma.webhookDelivery.findMany({
+            where,
+            select: deliverySelect,
+            orderBy: { createdAt: 'desc' },
+            skip: (pagination.page - 1) * pagination.pageSize,
+            take: pagination.pageSize,
+        }),
+        prisma.webhookDelivery.count({ where }),
+    ]);
+    return { data: rows.map(toDelivery), meta: pageMeta(pagination, total) };
+}
+
+/**
+ * Puts a failed delivery back in the queue with a fresh set of attempts, for example after
+ * the bakery fixed its endpoint. Deliveries of cancelled orders are never failed (they are
+ * cancelled), so a retried "order.placed" always belongs to a live order.
+ */
+export async function retryWebhookDelivery(bakeryId: string, deliveryId: string) {
+    const { count } = await prisma.webhookDelivery.updateMany({
+        where: { id: deliveryId, bakeryId, status: 'failed' },
+        data: { status: 'pending', attempts: 0, nextAttemptAt: new Date(), lastError: null, lockedAt: null },
+    });
+    if (count === 0) {
+        const exists = await prisma.webhookDelivery.findFirst({
+            where: { id: deliveryId, bakeryId },
+            select: { id: true },
+        });
+        if (!exists) throw notFound('Webhook delivery');
+        throw conflict('delivery_not_failed', 'Only failed deliveries can be retried.');
+    }
+    const delivery = await prisma.webhookDelivery.findUniqueOrThrow({
+        where: { id: deliveryId },
+        select: deliverySelect,
+    });
+    return toDelivery(delivery);
 }

@@ -136,3 +136,49 @@ describe('webhook delivery', () => {
         expect(receiver.received).toHaveLength(1);
     });
 });
+
+describe('webhook deliveries for bakeries', () => {
+    it('lists deliveries with their errors and retries a failed one', async () => {
+        const { bakery, orderId } = await placeOrder();
+        receiver.respondWith(500);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            await skipBackoff();
+            await runDeliveryCycle();
+        }
+
+        const list = await api()
+            .get('/v1/bakeries/me/webhook-deliveries?status=failed')
+            .set('x-api-key', bakery.apiKey)
+            .expect(200);
+        expect(list.body.data).toHaveLength(1);
+        const failed = list.body.data[0] as { id: string; lastError: string };
+        expect(failed.lastError).toContain('500');
+        expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe('failed');
+
+        receiver.respondWith(200);
+        const retried = await api()
+            .post(`/v1/bakeries/me/webhook-deliveries/${failed.id}/retry`)
+            .set('x-api-key', bakery.apiKey)
+            .expect(200);
+        expect(retried.body.data).toMatchObject({ status: 'pending', attempts: 0 });
+
+        await runDeliveryCycle();
+        expect((await prisma.order.findUniqueOrThrow({ where: { id: orderId } })).status).toBe('confirmed');
+
+        // Delivered now, so there is nothing left to retry
+        await api()
+            .post(`/v1/bakeries/me/webhook-deliveries/${failed.id}/retry`)
+            .set('x-api-key', bakery.apiKey)
+            .expect(409);
+    });
+
+    it("does not let a bakery touch another bakery's deliveries", async () => {
+        await placeOrder();
+        const delivery = await prisma.webhookDelivery.findFirstOrThrow();
+        const other = await createBakery('Outra');
+        await api()
+            .post(`/v1/bakeries/me/webhook-deliveries/${delivery.id}/retry`)
+            .set('x-api-key', other.apiKey)
+            .expect(404);
+    });
+});

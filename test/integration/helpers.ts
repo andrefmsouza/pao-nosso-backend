@@ -19,6 +19,8 @@ export const today = () => dateInZone(env.APP_TIMEZONE);
 export const tomorrow = () => addDays(today(), 1);
 export const yesterday = () => addDays(today(), -1);
 
+export const PASSWORD = 'correct-horse-battery';
+
 export async function createCompany(name = 'Acme') {
     const slug = `${name.toLowerCase().replace(/\W/g, '')}${++sequence}`;
     const response = await api()
@@ -28,7 +30,7 @@ export async function createCompany(name = 'Acme') {
             cnpj: nextCnpj(),
             email: `admin@${slug}.example`,
             name: `${name} Admin`,
-            password: 'correct-horse-battery',
+            password: PASSWORD,
         })
         .expect(201);
     const data = response.body.data as { token: string; company: { id: string }; user: { email: string } };
@@ -39,9 +41,15 @@ export async function createApiKey(adminToken: string, body: Record<string, unkn
     const response = await api()
         .post('/v1/api-keys')
         .set('authorization', `Bearer ${adminToken}`)
-        .send(body)
+        .send({ password: PASSWORD, ...body })
         .expect(201);
-    return response.body.data as { id: string; key: string; keyPrefix: string; maxOrderTotal: string | null };
+    return response.body.data as {
+        id: string;
+        key: string;
+        keyPrefix: string;
+        maxOrderTotal: string | null;
+        expiresAt: string | null;
+    };
 }
 
 export async function createBakery(name = 'Padaria Teste', webhookUrl?: string) {

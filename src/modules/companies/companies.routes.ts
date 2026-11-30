@@ -1,8 +1,16 @@
 import { Router } from 'express';
-import { forbidden } from '../../lib/errors.js';
-import { companyActor, requireUser } from '../../middleware/auth.js';
+import { userActor, requireUser } from '../../middleware/auth.js';
 import { authRateLimit } from '../../middleware/rate-limit.js';
-import { getMe, login, loginSchema, registerCompany, registerCompanySchema } from './companies.service.js';
+import {
+    changePassword,
+    changePasswordSchema,
+    getMe,
+    login,
+    loginSchema,
+    logout,
+    registerCompany,
+    registerCompanySchema,
+} from './companies.service.js';
 
 export const companiesRouter = Router();
 
@@ -15,8 +23,15 @@ companiesRouter.post('/auth/login', authRateLimit, async (req, res) => {
     res.json({ data: await login(loginSchema.parse(req.body)) });
 });
 
+companiesRouter.post('/auth/logout', requireUser(), async (_req, res) => {
+    await logout(userActor(res));
+    res.status(204).end();
+});
+
 companiesRouter.get('/me', requireUser(), async (_req, res) => {
-    const actor = companyActor(res);
-    if (actor.kind !== 'user') throw forbidden();
-    res.json({ data: await getMe(actor) });
+    res.json({ data: await getMe(userActor(res)) });
+});
+
+companiesRouter.post('/me/password', authRateLimit, requireUser(), async (req, res) => {
+    res.json({ data: await changePassword(userActor(res), changePasswordSchema.parse(req.body)) });
 });

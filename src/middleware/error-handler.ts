@@ -17,6 +17,7 @@ export const notFoundHandler: RequestHandler = (req, res) => {
 
 export const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
     if (error instanceof AppError) {
+        if (error.status === 401) res.set('www-authenticate', 'Bearer realm="pao-nosso"');
         return sendProblem(
             res,
             error.status,
@@ -48,5 +49,6 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, _next) => {
     }
 
     req.log.error({ err: error }, 'Unhandled error');
-    return sendProblem(res, 500, 'internal_error', 'Something went wrong on our side.');
+    // The request id lets support find the log line; the error itself stays internal
+    return sendProblem(res, 500, 'internal_error', 'Something went wrong on our side.', { requestId: req.id });
 };

@@ -109,6 +109,8 @@ model CompanyUser {
   passwordHash String          @map("password_hash")
   role         CompanyUserRole @default(member)
   active       Boolean         @default(true)
+  /// Part of every JWT. Bumping it (logout, password change) invalidates the user's tokens at once.
+  tokenVersion Int             @default(0) @map("token_version")
   createdAt    DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt    DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -130,6 +132,8 @@ model CompanyApiKey {
   /// Optional cap for a single order placed with this key
   maxOrderTotal Decimal?  @map("max_order_total") @db.Decimal(10, 2)
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Keys created through the API always expire. Null only for the seeded demo keys.
+  expiresAt     DateTime? @map("expires_at") @db.Timestamptz(3)
   lastUsedAt    DateTime? @map("last_used_at") @db.Timestamptz(3)
   revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(3)
 
@@ -213,4 +217,14 @@ model WebhookDelivery {
   @@unique([orderId, bakeryId, event])
   @@index([status, nextAttemptAt])
   @@map("webhook_deliveries")
+}
+
+/// Fixed-window counters for rate limiting, shared by every API instance.
+model RateLimitCounter {
+  key     String   @id
+  hits    Int
+  resetAt DateTime @map("reset_at") @db.Timestamptz(3)
+
+  @@index([resetAt])
+  @@map("rate_limit_counters")
 }

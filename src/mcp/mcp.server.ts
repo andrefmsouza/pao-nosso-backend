@@ -51,7 +51,7 @@ async function run(action: () => Promise<unknown>): Promise<CallToolResult> {
 
 /** A server per request, bound to the company that owns the API key (the transport is stateless). */
 export function createMcpServer(actor: CompanyApiKeyActor): McpServer {
-    const server = new McpServer({ name: 'pao-nosso', version: '2.0.0' }, { instructions: INSTRUCTIONS });
+    const server = new McpServer({ name: 'pao-nosso', version: '2.1.0' }, { instructions: INSTRUCTIONS });
 
     server.registerTool(
         'get_ordering_rules',
